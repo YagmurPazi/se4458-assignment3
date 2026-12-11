@@ -1,0 +1,555 @@
+# SE 4458 – Assignment 3: Serverless Order Processing — Uygulama Planı
+
+> Bu doküman projenin tek referansıdır. Her faz, adımları ve "bitti" kriteri ile tanımlıdır.
+> Kararlar değişirse önce bu dosya güncellenir, sonra kod.
+
+---
+
+## 0. Kesinleşen Kararlar
+
+| Konu | Karar | Kısa gerekçe |
+|---|---|---|
+| Dil / runtime | Python 3.13, arm64 | boto3 hazır, `Decimal` ile para hesabı, lokal Python 3.13 ile aynı |
+| Altyapı | AWS SAM (`template.yaml`) | Tek komutla kur/sil, tekrarlanabilir, ASL JSON ayrı dosyada |
+| Veritabanı | DynamoDB (on-demand) | Bağlantı havuzu yok, koşullu yazma + transaction, Lambda ölçeğiyle uyumlu |
+| Workflow tipi | Standard (ikisi de) | Exactly-once, ödeme yan etkisi, görsel execution geçmişi, 5 dk sınırı yok |
+| Region | **eu-north-1** (Stockholm) — hesabın home region'ı, doğrulandı | Hesap AWS'nin yeni "project" deneyiminde: home region dışındaki bölgesel servisler engelli |
+| Hesap tipi | Yeni AWS deneyimi, Free plan ($100 kredi, 120 gün) | Root kullanıcı yok, kimlik AWS Builder ID; CLI erişimi `aws login` ile (access key yok) |
+| Stok modeli | **Rezervasyon:** reserve → ödeme → commit, başarısızsa release | Yoğunlukta gereksiz ödeme/iade yok; gerçek stok yalnızca başarılı siparişte düşer |
+| Reddedilen sipariş | `Fail` state (`OrderRejected`) | Konsolda net "başarısız execution" |
+| Duplicate | `Succeed` state (`DuplicateIgnored`) | Hata değil, beklenen davranış |
+| Sorgu dili (ASL) | JSONPath (yalnızca toplu kontrol Choice'unda JSONata, bkz. §5.3) | Ders materyaliyle uyumlu, yaygın |
+| Log saklama | 30 gün (template parametresi `LogRetentionDays`) | Geliştirme, test, video ve teslim sürecini kapsar; kalıcı kayıt DB + SFN geçmişinde |
+| Scheduler | Varsayılan **DISABLED**, demo için açılır | Maliyet güvenliği |
+
+---
+
+## 1. Mimari
+
+```
+ [Kullanıcı / test script]
+        │ aws s3 cp order.json s3://se4458-orders-<acct>/incoming/
+        ▼
+ S3: se4458-orders-<acct>          (EventBridge bildirimleri açık)
+        │ "Object Created"
+        ▼
+ EventBridge Rule: OrderFileUploadedRule
+   filtre: bucket = orders bucket  AND  key wildcard "incoming/*.json"
+   InputTransformer → {"source": {bucket, key, eventId, eventTime}}
+   hedef retry policy + DLQ (SQS) [opsiyonel, Faz 4]
+        │ states:StartExecution
+        ▼
+ Step Functions (STANDARD): OrderProcessingWorkflow ──► 13 Lambda ──► DynamoDB
+                                                                     Customers / Products /
+                                                                     Orders (+GSI) / Payments
+ EventBridge Scheduler: ReportSchedule  rate(5 minutes) [demo]
+        │ input {scheduledTime, windowMinutes}
+        ▼
+ Step Functions (STANDARD): ReportingWorkflow ──► generate-report Lambda ──► DynamoDB (GSI Query)
+                                             └─► S3 PutObject (SDK entegrasyonu)
+                                                  se4458-reports-<acct>/reports/YYYY/MM/DD/report-<ts>.json
+
+ Gözlem: CloudWatch Logs (SFN ALL + Lambda JSON log), CloudWatch Dashboard
+```
+
+**Özyinelemeli tetiklenmeyi önleme (3 katman):**
+1. Raporlar ayrı bucket'a yazılır.
+2. Kural yalnızca `incoming/` + `.json` eşleşmesini dinler.
+3. Hiçbir workflow/Lambda `incoming/` altına yazmaz.
+
+---
+
+## 2. AWS Kaynakları (hepsi `template.yaml` içinde)
+
+| Kaynak | Ad (örnek) |
+|---|---|
+| Stack | `se4458-order-processing` |
+| S3 | `se4458-orders-${AccountId}`, `se4458-reports-${AccountId}` (versioning kapalı) |
+| DynamoDB | `se4458-Customers`, `se4458-Products`, `se4458-Orders` (+ `ProcessedDateIndex`), `se4458-Payments` |
+| Lambda Layer | `se4458-shared` (db yardımcıları, hata sınıfları, Decimal JSON encoder, logger) |
+| Lambda ×14 | bkz. §4 |
+| State machine ×2 | `OrderProcessingWorkflow`, `ReportingWorkflow` |
+| EventBridge Rule | `OrderFileUploadedRule` |
+| Scheduler | `ReportSchedule` |
+| IAM rolleri | Lambda başına least-privilege (SAM policy template), SFN rolleri, EventBridge→SFN, Scheduler→SFN |
+| Log grupları | SFN + her Lambda, retention 30 gün |
+| CloudWatch Dashboard | `se4458-orders` |
+| (Ops.) SQS DLQ | `se4458-eventbridge-dlq` |
+
+Template parametreleri: `ScheduleState` (DISABLED/ENABLED), `ScheduleExpression`, `ReportWindowMinutes`, `LogRetentionDays`.
+
+---
+
+## 3. Veri Modeli (DynamoDB)
+
+### 3.1 Customers — PK `customerId`
+| Alan | Tip | Not |
+|---|---|---|
+| customerId | S | `CUST-101` |
+| name | S | |
+| email | S | simüle bildirim için |
+| status | S | `ACTIVE` \| `BLOCKED` (eligibility) |
+
+### 3.2 Products — PK `productId`
+| Alan | Tip | Not |
+|---|---|---|
+| productId, name | S | |
+| unitPrice | N | güncel fiyat |
+| onHandQuantity | N | fiziksel stok — **yalnızca commit'te düşer** |
+| availableQuantity | N | satılabilir stok (= onHand − reserved) |
+| reservedQuantity | N | ödemesi süren siparişlerin tuttuğu |
+| updatedAt | S | |
+
+> **Neden üç alan?** DynamoDB koşul ifadelerinde aritmetik yok (`available - reserved >= q` yazılamaz).
+> Bu yüzden satılabilir stok ayrı tutulur ve koşul tek alan üzerinde kurulur: `availableQuantity >= :q`.
+> Değişmez kural: `onHand = available + reserved`.
+
+| İşlem | Products güncellemesi | Koşul |
+|---|---|---|
+| Reserve | `available -= q`, `reserved += q` | `available >= q` |
+| Release | `available += q`, `reserved -= q` | `reserved >= q` |
+| Commit | `reserved -= q`, `onHand -= q` | `reserved >= q` |
+
+### 3.3 Orders — PK `orderId`
+| Alan | Not |
+|---|---|
+| orderId, customerId, paymentMethod, deliveryType | sipariş dosyasından |
+| status | `PROCESSING` → `CONFIRMED` \| `REJECTED` |
+| rejectionReason, failedStep | ret sebebi ve hangi adımda |
+| items[] | `{productId, name, quantity, unitPrice, lineTotal}` — **fiyat snapshot'ı (T10)** |
+| subtotal, discount, deliveryCharge, totalAmount | |
+| reservationStatus | `RESERVED` → `COMMITTED` \| `RELEASED` (idempotency durum makinesi) |
+| paymentId, paymentStatus, refundStatus | |
+| notificationStatus, notificationMessage | `SENT` \| `FAILED` |
+| sourceBucket, sourceKey, executionArn | izlenebilirlik |
+| createdAt, processedAt (ISO-8601 UTC) | |
+| processedDate (`YYYY-MM-DD`, UTC) | yalnızca final durumda yazılır → **sparse GSI** |
+
+**GSI `ProcessedDateIndex`:** PK `processedDate`, SK `processedAt`, projection ALL.
+PROCESSING siparişlerde `processedDate` olmadığı için index'e girmezler → rapor yalnızca sonuçlanmış siparişleri görür.
+
+### 3.4 Payments — PK `orderId` (idempotency anahtarı)
+`paymentId, status (SUCCEEDED|DECLINED|REFUNDED), amount, method, attempts, createdAt, refundedAt`
+
+### 3.5 Para birimi ve sayılar
+- Tüm hesaplar `Decimal`, 2 hane, `ROUND_HALF_UP`; para birimi USD.
+- Lambda çıktılarında Decimal → JSON number (layer'daki encoder).
+
+---
+
+## 4. Lambda Fonksiyonları (14)
+
+Ortak: Python 3.13, arm64, 256 MB, timeout 10 sn, yapılandırılmış JSON log (`orderId`, `step`, `executionArn`).
+
+| # | Lambda | Girdi | Çıktı | Fırlattığı hatalar |
+|---|---|---|---|---|
+| 1 | `load-order` | `source.bucket/key` | `order` (ham JSON) | `InvalidOrderFileError` (parse edilemedi / boş / >256KB) |
+| 2 | `validate-order` | `order` | `{valid, errors[]}` | – |
+| 3 | `register-order` | `order`, `source`, `executionArn` | `{isDuplicate, existingStatus}` | – (koşullu put; ConditionalCheckFailed → duplicate) |
+| 4 | `check-customer` | `customerId` | `{customerId, name, email, eligible, reason}` | – |
+| 5 | `check-product` (Map içinde) | `{productId, quantity}` | `{productId, name, unitPrice, requestedQuantity, availableQuantity, available, reason}` | – |
+| 6 | `calculate-total` | `checks.items`, `deliveryType` | `pricing{items[], subtotal, discount, deliveryCharge, totalAmount}` | – |
+| 7 | `reserve-inventory` | `orderId`, `pricing.items` | `{reservationStatus: RESERVED}` | `OutOfStockError`, `TransactionConflictError` |
+| 8 | `process-payment` | `orderId`, `totalAmount`, `paymentMethod`, `simulation`, `retryCount` | `{paymentId, status}` | `TransientPaymentError`, `PaymentDeclinedError` |
+| 9 | `release-inventory` | `orderId`, `pricing.items` | `{reservationStatus: RELEASED}` | `TransactionConflictError` |
+| 10 | `commit-order` | tüm state | `{status: CONFIRMED}` | `TransactionConflictError` |
+| 11 | `refund-payment` | `orderId` | `{refundStatus: REFUNDED}` | – |
+| 12 | `reject-order` | `order`/`source`, `rejection` | `{status: REJECTED}` | – |
+| 13 | `send-notification` | `orderId`, `customer`, `outcome`, `simulation` | `{notificationStatus: SENT}` | `NotificationError` |
+| 14 | `generate-report` | `scheduledTime`, `windowMinutes` | `{report, orderCount, s3Key}` | – |
+
+### 4.1 Idempotency (her yan etkili adım kendi başına güvenli)
+- **register-order:** `PutItem` + `attribute_not_exists(orderId)`.
+- **reserve-inventory:** `TransactWriteItems` = [Orders: `SET reservationStatus=RESERVED` koşul `attribute_not_exists(reservationStatus)`] + [her ürün için §3.2 Reserve].
+  - Orders koşulu tutmazsa ve mevcut değer RESERVED ise → zaten yapılmış, başarı say (Lambda retry senaryosu).
+  - Ürün koşulu tutmazsa → `OutOfStockError`.
+  - İptal sebebi `TransactionConflict` ise → `TransactionConflictError` (retry).
+- **process-payment:** Payments `PutItem` + `attribute_not_exists(orderId)`. Kayıt zaten `SUCCEEDED` ise aynı `paymentId` döner, tekrar tahsilat yok.
+- **commit-order:** tek transaction = Orders (`reservationStatus` RESERVED→COMMITTED, `status=CONFIRMED`, fiyatlar, `processedAt/Date`; koşul `reservationStatus = RESERVED`) + her ürün §3.2 Commit.
+- **release-inventory:** Orders `RESERVED→RELEASED` koşullu + ürünler §3.2 Release. Zaten RELEASED ise başarı.
+- **refund-payment:** Payments `SUCCEEDED→REFUNDED` koşullu; zaten REFUNDED ise başarı.
+- **reject-order:** koşul `attribute_not_exists(orderId) OR status = PROCESSING` → sonuçlanmış bir sipariş asla ezilmez.
+
+### 4.2 Test simülasyon kancası (sipariş JSON'unda opsiyonel)
+```json
+"simulation": { "payment": "TRANSIENT_FAILURE" | "PERMANENT_FAILURE", "notification": "FAILURE" }
+```
+- `TRANSIENT_FAILURE`: `retryCount < 2` ise `TransientPaymentError`, 3. denemede başarı. `retryCount` değeri `$$.State.RetryCount` ile Lambda'ya geçirilir, deterministik.
+- `PERMANENT_FAILURE`: `PaymentDeclinedError`.
+- `notification: FAILURE`: her denemede `NotificationError`.
+
+---
+
+## 5. Order Processing Workflow (ASL)
+
+### 5.1 Akış
+
+```
+LoadOrder ───────────── Catch InvalidOrderFileError ──► SetInvalidFile ──────────────┐
+ValidateOrder                                                                         │
+◇ IsOrderValid? ─── false ──► SetInvalidOrder ────────────────────────────────────────┤
+RegisterOrder                                                                         │
+◇ IsDuplicate? ─── true ──► DuplicateIgnored (Succeed)                                │
+RunChecks (PARALLEL) ─── Catch States.ALL ──► SetSystemError ─────────────────────────┤
+   ├─ CheckCustomer                                                                   │
+   └─ CheckItems (MAP, items, MaxConcurrency 10) → CheckProduct                       │
+◇ CanFulfill? ─ customer not eligible ──► SetCustomerRejected ────────────────────────┤
+              ─ any item unavailable  ──► SetItemsUnavailable ────────────────────────┤
+CalculateTotal                                                                        │
+ReserveInventory ─── Catch OutOfStockError ──► SetOutOfStock ─────────────────────────┤
+ProcessPayment  [Retry TransientPaymentError ×3]                                      │
+   └─ Catch (Declined / retry tükendi / ALL) ──► ReleaseInventory ──► SetPaymentFailed┤
+CommitOrder ─── Catch States.ALL ──► RefundPayment ──► ReleaseInventory ──► SetSystemError
+SendConfirmation [Retry NotificationError ×2]                                         │
+   └─ Catch ──► MarkNotificationFailed (SDK dynamodb:updateItem)                      │
+OrderConfirmed (Succeed)                                                              ▼
+                                   RejectOrder → SendRejectionNotice (Catch: devam) → OrderRejected (Fail)
+
+Telafi adımı başarısızsa (Refund/Release retry'ları tükendi) → CompensationFailed (Fail)
+RejectOrder başarısızsa → PersistenceFailed (Fail)
+```
+
+### 5.2 State durumu (ResultPath düzeni)
+```
+$.source        EventBridge'den {bucket, key, eventId, eventTime}
+$.order         load-order
+$.validation    validate-order
+$.registration  register-order
+$.checks        {customer, items[]}   (Parallel ResultSelector)
+$.pricing       calculate-total
+$.reservation   reserve-inventory
+$.payment       process-payment
+$.commit        commit-order
+$.error         Catch çıktısı {Error, Cause}
+$.rejection     Set* Pass state'leri: {reason, failedStep}
+```
+`Set*` Pass state'leri her ret yolunda `reason` + `failedStep` yazar ve hepsi tek bir `RejectOrder`'a bağlanır. Konsol grafiğinde hangi yoldan ret geldiği görünür.
+`OrderRejected` Fail state'i `ErrorPath: $.rejection.reason` ve `CausePath` ile dinamik hata kodu taşır.
+
+### 5.3 Teknik notlar
+- **CanFulfill Choice'u:** Map çıktısı bir dizi; "tüm kalemler mevcut mu" kontrolü JSONPath Choice ile yazılamıyor. Plan: bu tek Choice state'inde `QueryLanguage: JSONata` kullanmak: `$count($states.input.checks.items[available=false]) > 0`. Yedek plan: Pass + JSONPath filtre + `States.ArrayLength`. Faz 3'te doğrulanacak.
+- **Ortak Retry bloğu (her Lambda Task'ı):** `Lambda.ServiceException`, `Lambda.AWSLambdaException`, `Lambda.SdkClientException`, `Lambda.TooManyRequestsException`. 2 sn, ×3, backoff 2, `JitterStrategy: FULL`.
+- **Adıma özel Retry:**
+  - `ProcessPayment`: `TransientPaymentError` 2 sn, MaxAttempts 3, backoff 2, jitter.
+  - `Reserve`/`Commit`/`Release`: `TransactionConflictError` 1 sn, ×5, backoff 1.5, jitter.
+  - `SendConfirmation`: `NotificationError` 1 sn, ×2.
+- Task'larda `TimeoutSeconds` tanımlanır; `States.Timeout` beklenmeyen hata yoluna düşer.
+- Çıktı boyutu limiti 256 KB → sipariş en fazla 20 kalem (doğrulama kuralı).
+
+---
+
+## 6. Reporting Workflow (ASL)
+
+```
+Scheduler input: {"scheduledTime": "<aws.scheduler.scheduled-time>", "windowMinutes": 5}
+GenerateReport (Lambda)   → pencere [scheduledTime − windowMinutes, scheduledTime)
+                            ProcessedDateIndex Query (pencere gün sınırını aşarsa 2 gün)
+◇ HasOrders? ─ orderCount = 0 ─► MarkEmptyReport (Pass: note = "No orders processed in this period")
+SaveReport  (arn:aws:states:::aws-sdk:s3:putObject, Body = States.JsonToString($.report))
+ReportGenerated (Succeed)            Catch ALL → ReportFailed (Fail)
+```
+
+Rapor içeriği:
+```json
+{
+  "reportId": "...", "generatedAt": "...", "periodStart": "...", "periodEnd": "...",
+  "totalProcessedOrders": 0, "successfulOrders": 0, "rejectedOrders": 0,
+  "totalRevenue": 0.00, "currency": "USD",
+  "rejectionsByReason": { "CUSTOMER_BLOCKED": 0 }, "note": null
+}
+```
+- **Demo:** `rate(5 minutes)` + 5 dk pencere → çakışma ve boşluk yok.
+- **Production:** `cron(0 23 * * ? *)`, `Europe/Istanbul`, 1440 dk pencere.
+- `totalProcessed = CONFIRMED + REJECTED`; duplicate ve PROCESSING sayılmaz. `revenue = Σ totalAmount (CONFIRMED)`, teslimat ücreti dahil.
+
+---
+
+## 7. Tetikleyici Konfigürasyonları (`config/` altına da kopyalanır)
+
+**EventBridge rule pattern**
+```json
+{
+  "source": ["aws.s3"],
+  "detail-type": ["Object Created"],
+  "detail": {
+    "bucket": { "name": ["se4458-orders-<ACCOUNT_ID>"] },
+    "object": { "key": [{ "wildcard": "incoming/*.json" }] }
+  }
+}
+```
+InputTransformer: `$.detail.bucket.name`, `$.detail.object.key`, `$.id`, `$.time` → `{"source": {...}}`.
+`load-order` key'i her ihtimale karşı `unquote_plus` ile çözer. Dosya adlarında boşluk kullanmama kuralı.
+
+**Scheduler:** `AWS::Scheduler::Schedule`, `FlexibleTimeWindow: OFF`, target = ReportingWorkflow ARN, `State: !Ref ScheduleState`.
+
+---
+
+## 8. İş Kuralları ve Varsayımlar (README "Business Assumptions and Design Decisions" kaynağı)
+
+Her madde README'de şu formatla yazılır: **Senaryo → Karar → Gerekçe → Uygulamadaki karşılığı → Sınırlama.**
+
+| # | Konu | Karar |
+|---|---|---|
+| A1 | Geçerli sipariş | `orderId` `^ORD-\d+$`; `customerId` dolu; 1–20 kalem; quantity 1–100 tamsayı; tekrar eden productId yok; paymentMethod ∈ {CREDIT_CARD, DEBIT_CARD, BANK_TRANSFER}; deliveryType ∈ {STANDARD, EXPRESS} |
+| A2 | Bozuk / orderId'siz dosya | `INVALID-<dosya-adı>` ID'siyle REJECTED / INVALID_FORMAT kaydı |
+| A3 | Bilinmeyen müşteri / ürün | REJECTED / CUSTOMER_NOT_FOUND, PRODUCT_NOT_FOUND |
+| A4 | İndirim | Ürün ara toplamı **> $500** ise ara toplama %10 (500 dahil değil) |
+| A5 | Teslimat | EXPRESS +$15 (indirimden sonra, indirime tabi değil); STANDARD $0 |
+| A6 | Fiyat kilidi | Fiyat `CheckProduct` anında okunur ve siparişe snapshot olarak yazılır; sonraki fiyat değişiklikleri etkilemez |
+| A7 | Stok zamanı | Rezervasyon modeli (§3.2); fiziksel stok yalnızca commit'te düşer |
+| A8 | Eşzamanlı son ürün | DB'ye ilk ulaşan kazanır; diğeri ödemeye gelmeden OUT_OF_STOCK; katı FIFO garanti edilmez |
+| A9 | Geçici / kalıcı ödeme hatası | Farklı exception sınıfları; geçici → 3 retry; tükenirse PAYMENT_UNAVAILABLE ile ret; kalıcı → PAYMENT_DECLINED |
+| A10 | Ödeme sonrası hata | Commit tek transaction → stok ve CONFIRMED ayrışamaz; beklenmeyen hata → refund + release + ret; telafi de başarısızsa CompensationFailed (manuel müdahale) |
+| A11 | Duplicate | Anahtar `orderId`, kalıcı olarak benzersiz; aynı ID ile yeniden gönderim (ilk sipariş reddedilmiş olsa bile) duplicate sayılır, yeni ID gerekir; S3→EventBridge'in "en az bir kez" teslimatı da bu yolla zararsız |
+| A12 | Bildirim hatası | 2 retry; başarısızsa sipariş CONFIRMED kalır, `notificationStatus=FAILED`; ödeme tekrarlanmaz (akış geri dönmez). Ret bildirimi hatası yutulur |
+| A13 | Rapor dönemi | §6; UTC tutulur; boş dönemde sıfırlı rapor + note |
+| A14 | Takılı durumlar | Execution çökerse sipariş PROCESSING / rezervasyon RESERVED kalabilir → sınırlama; production'da süreli rezervasyon + temizleyici |
+| A15 | Ödeme simülasyonu | `simulation` alanı test kancasıdır; production'da sağlayıcı yanıt kodlarından türetilir; authorize/capture önerilir |
+
+---
+
+## 9. Hata Yönetimi Matrisi (video ve README için)
+
+| Hata | Nerede | Mekanizma | Sonuç |
+|---|---|---|---|
+| Bozuk JSON | LoadOrder | Catch | REJECTED / INVALID_FORMAT, Fail |
+| Doğrulama hatası | IsOrderValid | Choice | REJECTED / INVALID_ORDER, Fail |
+| Bloklu müşteri | CanFulfill | Choice | REJECTED / CUSTOMER_BLOCKED, Fail |
+| Stok yetersiz (kontrol) | CanFulfill | Choice | REJECTED / INSUFFICIENT_STOCK, Fail |
+| Stok yarışı kaybı | ReserveInventory | Catch | REJECTED / OUT_OF_STOCK, Fail |
+| Transaction çakışması | Reserve/Commit/Release | Retry | Şeffaf kurtarma |
+| Geçici ödeme hatası | ProcessPayment | Retry | Kurtarma → CONFIRMED |
+| Kalıcı ödeme hatası | ProcessPayment | Catch → Release | REJECTED / PAYMENT_DECLINED, Fail |
+| Commit beklenmeyen hata | CommitOrder | Catch → Refund → Release | REJECTED / SYSTEM_ERROR, Fail |
+| Bildirim hatası | SendConfirmation | Retry → Catch | CONFIRMED, notification FAILED, Succeed |
+| Duplicate | IsDuplicate | Choice | DuplicateIgnored, Succeed |
+| Lambda throttle | Tüm Task'lar | Ortak Retry + jitter | Şeffaf kurtarma |
+
+---
+
+## 10. Seed Verisi ve Test Senaryoları
+
+**Seed** (`db/seed/*.json`, `scripts/seed_db.py`, `scripts/reset_db.py`)
+
+| Müşteri | Durum |
+|---|---|
+| CUST-101 | ACTIVE |
+| CUST-102 | BLOCKED |
+| CUST-103 | ACTIVE |
+
+| Ürün | Fiyat | Stok |
+|---|---|---|
+| P100 Kulaklık | $150 | 100 |
+| P200 Klavye | $80 | 50 |
+| P300 Monitör | $450 | **1** |
+| P400 Laptop | $1200 | 10 |
+
+**Senaryolar** (`tests/orders/`, `scripts/run_scenarios.py` → `tests/test-results.md`)
+
+| # | Girdi | Beklenen |
+|---|---|---|
+| T1 | ORD-1001: CUST-101, P100×2 + P200×1, EXPRESS | CONFIRMED, $380 + $15 = **$395** |
+| T2 | ORD-1002: quantity −1 | REJECTED / INVALID_ORDER |
+| T3 | ORD-1003: P300×5 | REJECTED / INSUFFICIENT_STOCK, stok değişmez |
+| T4 | ORD-1004: CUST-102 | REJECTED / CUSTOMER_BLOCKED |
+| T5 | ORD-1005: P100×2, P200×1, P400×1, EXPRESS | Map 3 kalem; 1580 − 158 + 15 = **$1437** |
+| T6 | ORD-1006: `TRANSIENT_FAILURE` | 2 hata, 3. denemede CONFIRMED; Payments.attempts = 3 |
+| T7 | ORD-1007: `PERMANENT_FAILURE` | REJECTED / PAYMENT_DECLINED; rezervasyon release, stok aynı |
+| T8 | T1 dosyası farklı adla tekrar | DuplicateIgnored; Payments 1 kayıt, stok tek düşüm |
+| T9 | T1 ve T5 öncesi/sonrası stok | onHand/available doğru azalmış, reserved = 0 |
+| T10 | T1 sonrası P100 → $200, ardından ORD-1010 | ORD-1001 hâlâ $395; ORD-1010 $200 fiyatla |
+| T11 | Scheduler açık, 1 tick | S3'te rapor; sayılar DB ile tutarlı |
+| T12 (ek) | ORD-1012a/b: P300×1, aynı anda paralel upload | Biri CONFIRMED, diğeri OUT_OF_STOCK; stok 0, eksi yok |
+| T13 (ek) | `notification: FAILURE` | CONFIRMED, notificationStatus=FAILED, tek ödeme |
+
+`run_scenarios.py`: DB'yi resetler → her dosyayı yükler → `ListExecutions` ile bitişi bekler → DB'yi okur → beklenen/gerçek tablosunu yazar.
+Her test için konsol ekran görüntüsü `docs/screenshots/` altına.
+
+---
+
+## 11. Repo Yapısı
+
+```
+se4458-assignment3/
+├── PLAN.md
+├── README.md
+├── template.yaml
+├── samconfig.toml               # secret yok, sadece stack/region
+├── .gitignore                   # .aws-sam/, .env, *.pem, __pycache__
+├── statemachines/
+│   ├── order-processing.asl.json
+│   └── reporting.asl.json
+├── functions/
+│   ├── shared/python/shared/    # layer: db.py, errors.py, money.py, logging.py
+│   ├── load_order/app.py
+│   └── … (14 klasör)
+├── config/
+│   ├── eventbridge-rule.json
+│   └── scheduler.json
+├── db/
+│   ├── data-model.md
+│   └── seed/{customers,products}.json
+├── scripts/
+│   ├── seed_db.py  reset_db.py  change_price.py
+│   ├── upload_order.sh  run_scenarios.py
+│   └── cleanup.sh               # bucket boşalt + sam delete
+├── tests/
+│   ├── unit/                    # pytest: validate, calculate-total, simülasyon mantığı
+│   ├── orders/T1_valid.json …
+│   └── test-results.md
+└── docs/
+    ├── architecture.drawio / architecture.png
+    ├── screenshots/
+    └── demo-script.md
+```
+
+---
+
+## 12. Yol Haritası (Faz Faz)
+
+### Faz 0 — AWS ve araç kurulumu *(birlikte, adım adım)*
+> Hesap AWS'nin yeni "project" deneyiminde (Free plan). Root kullanıcı ve IAM Identity Center adımları bu hesap tipinde geçerli değil.
+
+1. ✅ Lokal: `brew install awscli aws-sam-cli` (aws-cli 2.43.7, SAM CLI 1.174.1).
+2. AWS Builder ID'ye MFA: https://settings.aws.com → **Manage security and sign-in** → **Security** → **Register device** (iki cihaz önerilir).
+3. AWS Budgets: aylık bütçe + e-posta alarmı, e-posta doğrulaması (kredi takibi için; Free plan upgrade edilmedikçe ücret çıkmaz).
+4. CLI girişi: `aws login --profile se4458` → tarayıcıda proje seçilir (oturum ~12 saat, access key yok).
+5. `aws sts get-caller-identity --profile se4458` ve `aws configure get region --profile se4458` ile hesap ve region'ı doğrula.
+6. Service Quotas: Lambda concurrent executions değerini kontrol et (düşükse not al / artış talebi).
+7. EventBridge Scheduler'ın Free plan'da çalıştığını doğrula (dokümanda adıyla listelenmiyor).
+
+**Bitti:** `aws sts get-caller-identity` doğru projeyi gösteriyor, region belli, `sam --version` çalışıyor, MFA ve bütçe aktif.
+
+**Durum (2026-12-12): ✅ Tamamlandı.**
+- Hesap `504016727703`, rol `AccountFullAccessRole` (aws login, profil `se4458`), region `eu-north-1`.
+- Builder ID MFA (TOTP) kayıtlı; bütçe `se4458-monthly-budget` ($5/ay) aktif.
+- Lambda concurrent executions kotası: **400** (yeterli).
+- Lambda, Step Functions, DynamoDB, S3, EventBridge, Scheduler, CloudFormation API'leri erişilebilir (list çağrıları başarılı). Scheduler'da kaynak oluşturma Faz 5'te fiilen doğrulanacak.
+
+### Faz 1 — İskelet, veritabanı, bucket'lar
+1. `git init`, `.gitignore`, GitHub repo (private başla, teslimde public ya da hocayı collaborator ekle).
+2. `template.yaml`: parametreler, 4 tablo + GSI, 2 bucket (EventBridge açık), layer.
+3. `sam build && sam deploy --guided` (ilk deploy).
+4. `seed_db.py` + `reset_db.py`; konsolda veriyi kontrol et.
+
+**Bitti:** Tablolar ve bucket'lar AWS'de, seed verisi görünüyor, ilk commit.
+
+**Durum (2026-12-12): ✅ Tamamlandı.**
+- Stack `se4458-order-processing` (eu-north-1): 4 tablo (`ProcessedDateIndex` ACTIVE), `se4458-orders-504016727703` (EventBridge açık), `se4458-reports-504016727703`.
+- Seed yüklendi: 3 müşteri, 4 ürün. `scripts/seed_db.py`, `scripts/reset_db.py`.
+- Lokal araçlar `.venv` içinde (`requirements-dev.txt`); `aws login` oturumu için `boto3[crt]` gerekli.
+- Shared Lambda layer Faz 2'ye kaydırıldı (içeriği Lambda'larla birlikte yazılacak).
+- GitHub remote henüz yok (repo açılması kullanıcıyla birlikte yapılacak).
+
+### Faz 2 — Lambda'lar
+1. Shared layer: boto3 client'ları, hata sınıfları, `Money` yardımcıları, Decimal encoder, logger.
+2. Saf mantık Lambda'ları + unit test: validate, calculate-total.
+3. DB Lambda'ları: register, check-customer, check-product, reserve, commit, release, reject.
+4. Ödeme/bildirim: process-payment (simülasyon), refund, send-notification.
+5. load-order, generate-report.
+6. Her Lambda'yı `sam remote invoke` ile örnek event'le tek tek dene.
+
+**Bitti:** 14 Lambda deploy edildi, unit testler geçiyor, her biri tek başına doğru çıktı veriyor.
+
+### Faz 3 — Order workflow
+1. `order-processing.asl.json` (DefinitionSubstitutions ile ARN'ler).
+2. Konsolda Workflow Studio grafiğini kontrol et.
+3. Elle `StartExecution` ile T1, T2, T4 input'larını dene (EventBridge'siz).
+4. CanFulfill JSONata Choice'unu doğrula (yedek plana geçiş kararı burada).
+5. Logging (ALL) ve log retention'ı ayarla.
+
+**Bitti:** Elle başlatılan execution'larda başarılı ve ret yolları doğru, DB doğru güncelleniyor.
+
+### Faz 4 — S3 → EventBridge tetikleme
+1. Rule + InputTransformer + SFN hedef rolü.
+2. (Ops.) Hedef retry policy + DLQ.
+3. `upload_order.sh T1` → execution otomatik başlıyor mu?
+4. Negatif kontrol: `reports/` veya `.txt` yüklemesi workflow tetiklememeli.
+
+**Bitti:** Dosya yükleyince workflow kendiliğinden çalışıyor, ilgisiz yüklemeler filtreleniyor.
+
+### Faz 5 — Raporlama + Scheduler
+1. `reporting.asl.json` + generate-report.
+2. Scheduler (önce ENABLED, test, sonra tekrar DISABLED).
+3. Boş dönem ve dolu dönem raporlarını S3'te kontrol et.
+
+**Bitti:** Scheduler kendiliğinden çalışıyor, rapor S3'te, sayılar DB ile tutarlı.
+
+### Faz 6 — Test ve gözlem
+1. `run_scenarios.py` ile T1–T13 → `test-results.md`.
+2. Her senaryo için ekran görüntüsü (execution grafiği + DB kaydı).
+3. CloudWatch Dashboard + Logs Insights sorgusu ("failedStep'e göre retler").
+4. Hata matrisini (§9) gerçek çıktılarla doğrula.
+
+**Bitti:** Tüm senaryolar beklenen sonucu veriyor ve belgelendi.
+
+### Faz 7 — Dokümantasyon
+1. Mimari diyagram (draw.io, AWS ikonları) → `docs/architecture.png`.
+2. README bölümleri (§13).
+3. `config/` kopyaları, `db/data-model.md`.
+4. Secret taraması: `git grep -iE "AKIA|secret|password"`.
+
+**Bitti:** README hocanın istediği tüm başlıkları içeriyor, repo erişilebilir.
+
+### Faz 8 — Video
+1. `docs/demo-script.md` (§14) → prova.
+2. Kayıt öncesi: `reset_db.py`, Scheduler ENABLED, eski execution'ları ayır.
+3. Kayıt (5–10 dk) → YouTube unlisted veya Drive (repoya koyulmaz).
+
+**Bitti:** Video 9.2'deki 12 maddenin hepsini gösteriyor, link herkese açık erişilebilir.
+
+### Faz 9 — Temizlik ve teslim
+1. Scheduler DISABLED → `cleanup.sh` (bucket'ları boşalt, `sam delete`).
+2. Billing'de kalan kaynak/ücret kontrolü.
+3. GitHub URL + video URL teslim.
+
+---
+
+## 13. README İskeleti
+
+1. Application Overview
+2. System Architecture (diyagram + bileşenler)
+3. Workflow Descriptions (her iki ASL, state tablosu, konsol grafikleri)
+4. Database Design and Selection (tablolar, GSI, stok modeli, idempotency)
+5. Business Assumptions and Design Decisions (§8, beşli formatta)
+6. Error Handling (§9)
+7. Deployment and Configuration Instructions (önkoşullar, `sam deploy`, seed, scheduler açma/kapama, cleanup)
+8. Test Scenarios and Results (`test-results.md` özeti + linkler)
+9. Architecture and Scalability Questions
+   - Q1 Standard vs Express: exactly-once, görsel geçmiş, süre; maliyet hesabı (sipariş başına geçiş sayısı × 100k)
+   - Q2 DynamoDB: bağlantısız erişim, on-demand ölçek, koşullu yazma; sıcak ürün partition limiti
+   - Q3 Paralel vs sıralı: Parallel/Map dalları ve bağımlılık zinciri
+   - Q4 100k/saat: hesap kotaları (StartExecution, state transition, Lambda concurrency; değerler Service Quotas'tan), sıcak ürün, SQS tamponu + DLQ, FIFO ile ürün bazlı sıralama
+   - Q5 Tutarlılık: T12 sonuçları, rezervasyon + commit transaction'ı, telafi yolu
+10. Known Limitations
+11. Demo Video Link
+
+---
+
+## 14. Video Senaryosu Taslağı (Faz 8'de detaylanacak)
+
+| Süre | Sahne | Karşıladığı madde |
+|---|---|---|
+| 0:00–1:00 | Mimari diyagram + temel kararlar | Mimari, kararlar |
+| 1:00–1:45 | Lambda listesi, DynamoDB tabloları ve seed verisi | Lambda'lar, DB yapısı |
+| 1:45–2:30 | İki workflow'un grafiği (Choice/Parallel/Map/Retry/Catch) | Her iki workflow |
+| 2:30–4:00 | T1 upload → otomatik execution → grafik → DB'de CONFIRMED + stok düşümü | Otomatik tetikleme, Parallel/Map, DB güncellemesi |
+| 4:00–5:30 | T4 / T3 / T7 → kırmızı execution, failedStep, CloudWatch | Başarısız sipariş, hata yönetimi, monitoring |
+| 5:30–6:30 | T6 retry event'leri, T13 bildirim hatası | Retry mekanizması |
+| 6:30–7:15 | T8 duplicate → DuplicateIgnored, Payments tek kayıt | Duplicate |
+| 7:15–7:45 | T12 eşzamanlı son ürün | Tutarlılık (bonus) |
+| 7:45–9:00 | Scheduler tick → reporting execution → S3'teki rapor | Scheduler, rapor |
+| 9:00–9:30 | Sınırlamalar + kapanış | Varsayımlar |
+
+---
+
+## 15. Riskler ve Açık Noktalar
+
+| Risk | Önlem |
+|---|---|
+| Yeni hesapta düşük Lambda concurrency kotası | Faz 0'da kontrol; ortak Retry + jitter; gerekirse Map MaxConcurrency'yi düşür |
+| JSONata Choice beklendiği gibi çalışmazsa | Pass + JSONPath filtre yedek planı (Faz 3) |
+| S3 key encoding | `unquote_plus` + dosya adı kuralı |
+| Scheduler'ın açık unutulması / maliyet | Varsayılan DISABLED, bütçe alarmı, `cleanup.sh` |
+| GSI'ın eventual consistency'si | Rapor penceresi geçmişe dönük; sınırlama olarak yazılır |
+| Kayıt öncesi kirli veri | `reset_db.py` + kayıt kontrol listesi |

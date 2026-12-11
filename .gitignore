@@ -1,0 +1,24 @@
+# SAM build artefacts
+.aws-sam/
+
+# Python
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Secrets / local env (never commit credentials)
+.env
+.env.*
+*.pem
+*.key
+credentials
+.aws/
+
+# OS / editor
+.DS_Store
+.idea/
+.vscode/
+
+# Assignment brief (course material, not part of the solution)
+SE 4458_Assignment3_Workflows_GroupA_order.pdf

@@ -1,0 +1,143 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  SE 4458 Assignment 3 - Serverless order processing with AWS Step Functions,
+  Lambda, EventBridge, EventBridge Scheduler, DynamoDB and S3.
+
+# ---------------------------------------------------------------------------
+# Faz 1: data layer (DynamoDB tables + S3 buckets).
+# Lambdas, state machines, the EventBridge rule and the scheduler are added
+# in later phases (see PLAN.md).
+# ---------------------------------------------------------------------------
+
+Parameters:
+  ProjectPrefix:
+    Type: String
+    Default: se4458
+    AllowedPattern: '^[a-z0-9-]{3,20}$'
+    Description: Prefix for every resource name (lowercase, used in S3 bucket names).
+
+Resources:
+  # ------------------------------------------------------------------ DynamoDB
+  CustomersTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      TableName: !Sub '${ProjectPrefix}-Customers'
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: customerId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: customerId
+          KeyType: HASH
+
+  ProductsTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      TableName: !Sub '${ProjectPrefix}-Products'
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: productId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: productId
+          KeyType: HASH
+
+  OrdersTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      TableName: !Sub '${ProjectPrefix}-Orders'
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: orderId
+          AttributeType: S
+        - AttributeName: processedDate
+          AttributeType: S
+        - AttributeName: processedAt
+          AttributeType: S
+      KeySchema:
+        - AttributeName: orderId
+          KeyType: HASH
+      GlobalSecondaryIndexes:
+        # Sparse index: only finalised orders (CONFIRMED / REJECTED) carry
+        # processedDate, so the reporting workflow never sees PROCESSING orders.
+        - IndexName: ProcessedDateIndex
+          KeySchema:
+            - AttributeName: processedDate
+              KeyType: HASH
+            - AttributeName: processedAt
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+
+  PaymentsTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      TableName: !Sub '${ProjectPrefix}-Payments'
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: orderId          # one payment per order = idempotency key
+          AttributeType: S
+      KeySchema:
+        - AttributeName: orderId
+          KeyType: HASH
+
+  # ------------------------------------------------------------------------ S3
+  OrdersBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      BucketName: !Sub '${ProjectPrefix}-orders-${AWS::AccountId}'
+      NotificationConfiguration:
+        EventBridgeConfiguration:
+          EventBridgeEnabled: true       # S3 -> EventBridge "Object Created" events
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+
+  # Reports live in a separate bucket so report writes can never trigger the
+  # order workflow (first layer of recursion protection).
+  ReportsBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      BucketName: !Sub '${ProjectPrefix}-reports-${AWS::AccountId}'
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+
+Outputs:
+  CustomersTableName:
+    Value: !Ref CustomersTable
+  ProductsTableName:
+    Value: !Ref ProductsTable
+  OrdersTableName:
+    Value: !Ref OrdersTable
+  PaymentsTableName:
+    Value: !Ref PaymentsTable
+  OrdersBucketName:
+    Value: !Ref OrdersBucket
+  ReportsBucketName:
+    Value: !Ref ReportsBucket

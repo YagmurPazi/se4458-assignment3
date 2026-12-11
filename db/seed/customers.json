@@ -1,0 +1,20 @@
+[
+  {
+    "customerId": "CUST-101",
+    "name": "Ayşe Demir",
+    "email": "ayse.demir@example.com",
+    "status": "ACTIVE"
+  },
+  {
+    "customerId": "CUST-102",
+    "name": "Mehmet Kaya",
+    "email": "mehmet.kaya@example.com",
+    "status": "BLOCKED"
+  },
+  {
+    "customerId": "CUST-103",
+    "name": "Zeynep Yılmaz",
+    "email": "zeynep.yilmaz@example.com",
+    "status": "ACTIVE"
+  }
+]

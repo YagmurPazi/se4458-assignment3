@@ -1,0 +1,3 @@
+# Local tooling only (scripts + unit tests). Lambda runtime already ships boto3.
+boto3[crt]>=1.42   # [crt] is required for credentials from `aws login`
+pytest>=8

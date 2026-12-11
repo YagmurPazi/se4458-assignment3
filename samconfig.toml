@@ -1,0 +1,22 @@
+# SAM CLI configuration. Contains no secrets: credentials come from `aws login --profile se4458`.
+version = 0.1
+
+[default.global.parameters]
+stack_name = "se4458-order-processing"
+region = "eu-north-1"
+profile = "se4458"
+
+[default.build.parameters]
+cached = true
+parallel = true
+
+[default.validate.parameters]
+lint = true
+
+[default.deploy.parameters]
+capabilities = "CAPABILITY_IAM CAPABILITY_NAMED_IAM"
+resolve_s3 = true
+s3_prefix = "se4458-order-processing"
+confirm_changeset = false
+fail_on_empty_changeset = false
+parameter_overrides = "ProjectPrefix=\"se4458\""
