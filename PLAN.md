@@ -359,8 +359,8 @@ Her madde README'de şu formatla yazılır: **Senaryo → Karar → Gerekçe →
 | T9 | T1 ve T5 öncesi/sonrası stok | onHand/available doğru azalmış, reserved = 0 |
 | T10 | T1 sonrası P100 → $200, ardından ORD-1010 | ORD-1001 hâlâ $395; ORD-1010 $200 fiyatla |
 | T11 | Scheduler açık, 1 tick | S3'te rapor; sayılar DB ile tutarlı |
-| T12 (ek) | ORD-1012a/b: P300×1, aynı anda paralel upload | Biri CONFIRMED, diğeri OUT_OF_STOCK; stok 0, eksi yok |
-| T13 (ek) | `notification: FAILURE` | CONFIRMED, notificationStatus=FAILED, tek ödeme |
+| T12 (ek) | ORD-1201 ve ORD-1202: P300×1, aynı anda paralel upload | Biri CONFIRMED, diğeri OUT_OF_STOCK; stok 0, eksi yok |
+| T13 (ek) | ORD-1301, `notification: FAILURE` | CONFIRMED, notificationStatus=FAILED, tek ödeme |
 
 `run_scenarios.py`: DB'yi resetler → her dosyayı yükler → `ListExecutions` ile bitişi bekler → DB'yi okur → beklenen/gerçek tablosunu yazar.
 Her test için konsol ekran görüntüsü `docs/screenshots/` altına.
@@ -391,6 +391,7 @@ se4458-assignment3/
 │   └── seed/{customers,products}.json
 ├── scripts/
 │   ├── seed_db.py  reset_db.py  change_price.py
+│   ├── aws_env.py  smoke_lambdas.py
 │   ├── upload_order.sh  run_scenarios.py
 │   └── cleanup.sh               # bucket boşalt + sam delete
 ├── tests/
@@ -450,6 +451,16 @@ se4458-assignment3/
 6. Her Lambda'yı `sam remote invoke` ile örnek event'le tek tek dene.
 
 **Bitti:** 14 Lambda deploy edildi, unit testler geçiyor, her biri tek başına doğru çıktı veriyor.
+
+**Durum (2026-12-12): ✅ Tamamlandı** (branch `faz-2-lambdas`).
+- Layer `se4458-shared` + 14 Lambda (`se4458-<ad>`), python3.13/arm64, JSON loglama, log retention 30 gün.
+- Unit testler: 37/37 (`tests/unit`: doğrulama, fiyat, ödeme simülasyonu, rapor penceresi/özeti, ret ID'si).
+- `scripts/smoke_lambdas.py`: Lambda'ları gerçek DB'ye karşı workflow sırasıyla çağırır, 40+ kontrol → ALL PASSED
+  (T1 mutlu yol, replay idempotency, T8 duplicate, T3/T4, T12 son ürün yarışı, T6 retry + refund + release, T7, T2, T13, T11).
+- Smoke testin yakaladığı ve düzeltilen hatalar: DynamoDB ayrılmış kelimeleri (`method`, `items` → `#amount`/`#items`, `paymentMethod`),
+  LogRecord'da ayrılmış `message` anahtarı.
+- Notlar: `load-order` girdisi doğrudan `$.source` (`{bucket, key}`); `send-notification` `recordOnOrder` alır
+  (reject-order `persisted=false` dönerse workflow bunu false geçmeli).
 
 ### Faz 3 — Order workflow
 1. `order-processing.asl.json` (DefinitionSubstitutions ile ARN'ler).

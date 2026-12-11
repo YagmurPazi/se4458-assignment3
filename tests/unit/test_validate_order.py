@@ -1,0 +1,57 @@
+import copy
+
+import pytest
+from conftest import load_function
+
+validate = load_function("validate_order").validate
+
+VALID = {
+    "orderId": "ORD-1001",
+    "customerId": "CUST-101",
+    "items": [{"productId": "P100", "quantity": 2}, {"productId": "P200", "quantity": 1}],
+    "paymentMethod": "CREDIT_CARD",
+    "deliveryType": "EXPRESS",
+}
+
+
+def with_change(**changes):
+    order = copy.deepcopy(VALID)
+    order.update(changes)
+    return order
+
+
+def test_sample_order_from_assignment_is_valid():
+    assert validate(VALID) == []
+
+
+def test_simulation_hook_is_allowed():
+    assert validate(with_change(simulation={"payment": "TRANSIENT_FAILURE"})) == []
+
+
+@pytest.mark.parametrize("order, fragment", [
+    ("not an object", "JSON object"),
+    (with_change(orderId="1001"), "orderId"),
+    (with_change(orderId=None), "orderId"),
+    (with_change(customerId=""), "customerId"),
+    (with_change(items=[]), "non-empty"),
+    (with_change(items=[{"productId": "P100", "quantity": -1}]), "quantity"),
+    (with_change(items=[{"productId": "P100", "quantity": 0}]), "quantity"),
+    (with_change(items=[{"productId": "P100", "quantity": 2.5}]), "quantity"),
+    (with_change(items=[{"productId": "P100", "quantity": True}]), "quantity"),
+    (with_change(items=[{"productId": "P100", "quantity": 101}]), "quantity"),
+    (with_change(items=[{"quantity": 1}]), "productId"),
+    (with_change(items=[{"productId": "P100", "quantity": 1}, {"productId": "P100", "quantity": 1}]), "more than once"),
+    (with_change(items=[{"productId": f"P{i}", "quantity": 1} for i in range(21)]), "at most 20"),
+    (with_change(paymentMethod="CASH"), "paymentMethod"),
+    (with_change(deliveryType="DRONE"), "deliveryType"),
+    (with_change(simulation={"payment": "SOMETIMES"}), "simulation.payment"),
+])
+def test_invalid_orders_are_reported(order, fragment):
+    errors = validate(order)
+    assert errors, "expected at least one validation error"
+    assert any(fragment in e for e in errors), errors
+
+
+def test_all_errors_are_collected_not_only_the_first():
+    errors = validate({"orderId": "x", "items": []})
+    assert len(errors) >= 4

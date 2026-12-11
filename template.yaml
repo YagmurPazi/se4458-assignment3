@@ -5,9 +5,10 @@ Description: >
   Lambda, EventBridge, EventBridge Scheduler, DynamoDB and S3.
 
 # ---------------------------------------------------------------------------
-# Faz 1: data layer (DynamoDB tables + S3 buckets).
-# Lambdas, state machines, the EventBridge rule and the scheduler are added
-# in later phases (see PLAN.md).
+# Faz 1: data layer (DynamoDB tables + S3 buckets)
+# Faz 2: shared layer + 14 Lambda functions (one responsibility each)
+# State machines, the EventBridge rule and the scheduler are added in later
+# phases (see PLAN.md).
 # ---------------------------------------------------------------------------
 
 Parameters:
@@ -16,6 +17,32 @@ Parameters:
     Default: se4458
     AllowedPattern: '^[a-z0-9-]{3,20}$'
     Description: Prefix for every resource name (lowercase, used in S3 bucket names).
+
+  LogRetentionDays:
+    Type: Number
+    Default: 30
+    AllowedValues: [7, 14, 30, 60, 90]
+    Description: CloudWatch Logs retention for every Lambda and state machine log group.
+
+Globals:
+  Function:
+    Runtime: python3.13
+    Architectures: [arm64]
+    Handler: app.handler
+    MemorySize: 256
+    Timeout: 10
+    Layers:
+      - !Ref SharedLayer
+    LoggingConfig:
+      LogFormat: JSON            # every log line is JSON -> searchable in Logs Insights
+      ApplicationLogLevel: INFO
+      SystemLogLevel: WARN
+    Environment:
+      Variables:
+        CUSTOMERS_TABLE: !Ref CustomersTable
+        PRODUCTS_TABLE: !Ref ProductsTable
+        ORDERS_TABLE: !Ref OrdersTable
+        PAYMENTS_TABLE: !Ref PaymentsTable
 
 Resources:
   # ------------------------------------------------------------------ DynamoDB
@@ -127,6 +154,270 @@ Resources:
         ServerSideEncryptionConfiguration:
           - ServerSideEncryptionByDefault:
               SSEAlgorithm: AES256
+
+  # ------------------------------------------------------------- Lambda layer
+  SharedLayer:
+    Type: AWS::Serverless::LayerVersion
+    Properties:
+      LayerName: !Sub '${ProjectPrefix}-shared'
+      Description: Shared code (errors, DynamoDB helpers, money, clock, business rules)
+      ContentUri: functions/shared/
+      CompatibleRuntimes: [python3.13]
+      CompatibleArchitectures: [arm64]
+      RetentionPolicy: Delete
+
+  # ---------------------------------------------------------------- Lambdas
+  LoadOrderFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub '${ProjectPrefix}-load-order'
+      Description: Reads the uploaded order JSON file from S3 and parses it
+      CodeUri: functions/load_order/
+      Policies:
+        - S3ReadPolicy:
+            BucketName: !Ref OrdersBucket
+
+  LoadOrderLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${ProjectPrefix}-load-order'
+      RetentionInDays: !Ref LogRetentionDays
+
+  ValidateOrderFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub '${ProjectPrefix}-validate-order'
+      Description: Validates order structure and field formats
+      CodeUri: functions/validate_order/
+
+  ValidateOrderLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${ProjectPrefix}-validate-order'
+      RetentionInDays: !Ref LogRetentionDays
+
+  RegisterOrderFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub '${ProjectPrefix}-register-order'
+      Description: Idempotency gate - creates the PROCESSING order record or detects a duplicate
+      CodeUri: functions/register_order/
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref OrdersTable
+
+  RegisterOrderLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${ProjectPrefix}-register-order'
+      RetentionInDays: !Ref LogRetentionDays
+
+  CheckCustomerFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub '${ProjectPrefix}-check-customer'
+      Description: Checks customer eligibility in the Customers table
+      CodeUri: functions/check_customer/
+      Policies:
+        - DynamoDBReadPolicy:
+            TableName: !Ref CustomersTable
+
+  CheckCustomerLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${ProjectPrefix}-check-customer'
+      RetentionInDays: !Ref LogRetentionDays
+
+  CheckProductFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub '${ProjectPrefix}-check-product'
+      Description: Reads price and availability of one order item (Map iterator)
+      CodeUri: functions/check_product/
+      Policies:
+        - DynamoDBReadPolicy:
+            TableName: !Ref ProductsTable
+
+  CheckProductLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${ProjectPrefix}-check-product'
+      RetentionInDays: !Ref LogRetentionDays
+
+  CalculateTotalFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub '${ProjectPrefix}-calculate-total'
+      Description: Calculates subtotal, discount, delivery charge and total
+      CodeUri: functions/calculate_total/
+
+  CalculateTotalLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${ProjectPrefix}-calculate-total'
+      RetentionInDays: !Ref LogRetentionDays
+
+  ReserveInventoryFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub '${ProjectPrefix}-reserve-inventory'
+      Description: Reserves stock for the order in one transaction before payment
+      CodeUri: functions/reserve_inventory/
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref OrdersTable
+        - DynamoDBCrudPolicy:
+            TableName: !Ref ProductsTable
+
+  ReserveInventoryLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${ProjectPrefix}-reserve-inventory'
+      RetentionInDays: !Ref LogRetentionDays
+
+  ProcessPaymentFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub '${ProjectPrefix}-process-payment'
+      Description: Simulated idempotent payment (one charge per orderId)
+      CodeUri: functions/process_payment/
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref PaymentsTable
+
+  ProcessPaymentLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${ProjectPrefix}-process-payment'
+      RetentionInDays: !Ref LogRetentionDays
+
+  ReleaseInventoryFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub '${ProjectPrefix}-release-inventory'
+      Description: Releases a reservation when the order will not complete
+      CodeUri: functions/release_inventory/
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref OrdersTable
+        - DynamoDBCrudPolicy:
+            TableName: !Ref ProductsTable
+
+  ReleaseInventoryLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${ProjectPrefix}-release-inventory'
+      RetentionInDays: !Ref LogRetentionDays
+
+  CommitOrderFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub '${ProjectPrefix}-commit-order'
+      Description: Confirms the order and deducts inventory in one transaction
+      CodeUri: functions/commit_order/
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref OrdersTable
+        - DynamoDBCrudPolicy:
+            TableName: !Ref ProductsTable
+
+  CommitOrderLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${ProjectPrefix}-commit-order'
+      RetentionInDays: !Ref LogRetentionDays
+
+  RefundPaymentFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub '${ProjectPrefix}-refund-payment'
+      Description: Compensation - refunds a payment when commit fails
+      CodeUri: functions/refund_payment/
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref PaymentsTable
+
+  RefundPaymentLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${ProjectPrefix}-refund-payment'
+      RetentionInDays: !Ref LogRetentionDays
+
+  RejectOrderFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub '${ProjectPrefix}-reject-order'
+      Description: Persists a REJECTED order with reason and failed step
+      CodeUri: functions/reject_order/
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref OrdersTable
+
+  RejectOrderLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${ProjectPrefix}-reject-order'
+      RetentionInDays: !Ref LogRetentionDays
+
+  SendNotificationFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub '${ProjectPrefix}-send-notification'
+      Description: Simulated customer notification, recorded on the order
+      CodeUri: functions/send_notification/
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref OrdersTable
+
+  SendNotificationLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${ProjectPrefix}-send-notification'
+      RetentionInDays: !Ref LogRetentionDays
+
+  GenerateReportFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub '${ProjectPrefix}-generate-report'
+      Description: Summarises orders finalised in the reporting window
+      CodeUri: functions/generate_report/
+      Policies:
+        - DynamoDBReadPolicy:
+            TableName: !Ref OrdersTable
+
+  GenerateReportLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${ProjectPrefix}-generate-report'
+      RetentionInDays: !Ref LogRetentionDays
 
 Outputs:
   CustomersTableName:
