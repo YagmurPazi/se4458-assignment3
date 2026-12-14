@@ -598,6 +598,14 @@ se4458-assignment3/
 
 **Bitti:** Video 9.2'deki 12 maddenin hepsini gösteriyor, link herkese açık erişilebilir.
 
+**Durum (2026-12-14): 🟡 Senaryo hazır** (branch `faz-8-demo-script`); prova, ekran görüntüleri ve kayıt kullanıcıda.
+- `docs/demo-script.md`: 9 sahne (~10 dk), 9.2'nin 12 maddesinin sahne eşlemesi, her sahnede gösterilecek ekran /
+  yapılacak işlem / söylenecekler; kayıt öncesi ve sonrası kontrol listesi; `docs/screenshots/` listesi.
+- Zamanlama: scheduler kayıttan 1–2 dk önce açılır; 5 dakikalık tick'lerden biri sahne 4–7'deki siparişlerden sonra
+  düşer ve sahne 8'de gösterilir.
+- Komutlar kuru çalıştırıldı (T1, T2, T3, T4, T6, T7, T13, T8 S3 yüklemesiyle): beklenen durumlar, stok P100 98 / P200 47,
+  ORD-1001 tek ödeme. Ardından DB resetlendi, `incoming/` temizlendi, scheduler DISABLED.
+
 ### Faz 9 — Temizlik ve teslim
 1. Scheduler DISABLED → `cleanup.sh` (bucket'ları boşalt, `sam delete`).
 2. Billing'de kalan kaynak/ücret kontrolü.
