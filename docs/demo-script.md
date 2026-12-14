@@ -205,7 +205,7 @@ assumptions, limitations, the scalability answers and the cost analysis are in t
 2. Upload as **unlisted** on YouTube (or Google Drive with "anyone with the link"); open the link in a private
    window to check access.
 3. Put the link at the top of `README.md` (line "Demo video").
-4. After grading is safe: remove the AWS resources (README section 7, "Remove everything").
+4. Remove the AWS resources: `.venv/bin/python scripts/cleanup.py --dry-run`, then without `--dry-run` (README section 7).
 
 ## Screenshots for the repository (take them during the rehearsal)
 

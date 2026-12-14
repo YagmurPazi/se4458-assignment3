@@ -611,6 +611,16 @@ se4458-assignment3/
 2. Billing'de kalan kaynak/ücret kontrolü.
 3. GitHub URL + video URL teslim.
 
+
+**Durum (2026-12-14): 🟡 Script hazır, çalıştırılmadı** (branch `faz-9-cleanup`).
+- `scripts/cleanup.py` (plandaki `cleanup.sh` yerine, diğer scriptlerle aynı Python/profil): scheduler DISABLED → iki bucket'ı
+  boşalt → `se4458-order-processing` stack'ini sil ve bekle → SAM'in versiyonlu deploy bucket'ını boşalt ve
+  `aws-sam-cli-managed-default` stack'ini sil (`--keep-sam-bucket` ile atlanır) → stack dışı kalıntılar (log grupları,
+  layer versiyonları) → kalanları listele. Silmeden önce stack adını yazmayı ister; `--dry-run` hiçbir şey değiştirmez.
+- `--dry-run` denendi: 64+ stack kaynağı, 3 bucket (orders 1, reports 4, SAM 32 nesne/versiyon), 16 log grubu, 1 layer versiyonu.
+- AWS Budget silinmez (ücretsiz, hesabı izlemeye devam eder).
+- Sıra: video kaydı → link kontrolü → `cleanup.py` → birkaç gün sonra Billing kontrolü → teslim.
+
 ---
 
 ## 13. README İskeleti

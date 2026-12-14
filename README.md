@@ -324,11 +324,13 @@ Without the script, any upload works: `aws s3 cp order.json s3://se4458-orders-<
 ### Remove everything
 
 ```bash
-.venv/bin/python scripts/scheduler.py off
-aws s3 rm s3://se4458-orders-<account> --recursive
-aws s3 rm s3://se4458-reports-<account> --recursive
-sam delete --stack-name se4458-order-processing
+.venv/bin/python scripts/cleanup.py --dry-run   # list what would be deleted
+.venv/bin/python scripts/cleanup.py             # delete (asks you to type the stack name)
 ```
+
+[`scripts/cleanup.py`](scripts/cleanup.py) disables the schedule, empties both buckets, deletes the stack
+(every resource in `template.yaml`), empties and deletes SAM's versioned deployment bucket
+(`aws-sam-cli-managed-default`, skip with `--keep-sam-bucket`) and removes leftover log groups and layer versions.
 
 ---
 
@@ -552,7 +554,7 @@ logging should drop to level `ERROR` without execution data.
   VPCs or always-on servers.
 - Direct service integrations instead of extra Lambdas (`SaveReport` → S3, `MarkNotificationFailed` → DynamoDB).
 - A $5 monthly AWS Budget with e-mail alerts.
-- After the demo: scheduler off, buckets emptied, `sam delete` (Section 7).
+- After the demo: everything is removed with `scripts/cleanup.py` (Section 7).
 
 ---
 
