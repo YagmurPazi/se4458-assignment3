@@ -9,7 +9,7 @@ Simulation: `simulation.notification = "FAILURE"` raises NotificationError on ev
 attempt (the workflow retries twice, then marks notificationStatus = FAILED).
 
 Input : {"orderId", "outcome": "CONFIRMED" | "REJECTED", "customer": {...} | null,
-         "totalAmount": n | null, "reason": str | null, "simulation": {...} | null,
+         "totalAmount": n | null, "reason": str | null, "order": {...} | "simulation": {...},
          "recordOnOrder": bool (default true)}
 Output: {"notificationStatus": "SENT" | "SKIPPED_NO_CONTACT", "message": "..."}
 """
@@ -34,7 +34,7 @@ def handler(event, context):
     order_id = event["orderId"]
     outcome = event["outcome"]
     customer = event.get("customer") or {}
-    simulation = event.get("simulation") or {}
+    simulation = event.get("simulation") or (event.get("order") or {}).get("simulation") or {}
 
     if simulation.get("notification") == "FAILURE":
         log.warning("Notification failed (simulated)", extra={"orderId": order_id})
