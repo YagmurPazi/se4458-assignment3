@@ -5,6 +5,8 @@ Output: {"valid": bool, "errors": [str]}
 
 Only checks what can be decided from the order itself. Whether the customer or
 products exist / are eligible is decided later against the database.
+Fields this function does not check (e.g. a unitPrice, totalAmount or coupon in the file) are
+ignored by the workflow: prices always come from the Products table.
 """
 import re
 
@@ -18,8 +20,9 @@ def _is_int(value) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
-def _non_empty_str(value, max_len: int = 64) -> bool:
-    return isinstance(value, str) and 0 < len(value.strip()) <= max_len
+def _matches(value, pattern: str) -> bool:
+    """Whole-string match: rejects non-strings, surrounding spaces and a trailing newline."""
+    return isinstance(value, str) and re.fullmatch(pattern, value) is not None
 
 
 def validate(order) -> list[str]:
@@ -29,11 +32,11 @@ def validate(order) -> list[str]:
     errors: list[str] = []
 
     order_id = order.get("orderId")
-    if not isinstance(order_id, str) or not re.match(rules.ORDER_ID_PATTERN, order_id):
-        errors.append("orderId is required and must match ORD-<digits>")
+    if not _matches(order_id, rules.ORDER_ID_PATTERN):
+        errors.append("orderId is required and must match ORD-<number> (no leading zero, no spaces)")
 
-    if not _non_empty_str(order.get("customerId")):
-        errors.append("customerId is required")
+    if not _matches(order.get("customerId"), rules.CUSTOMER_ID_PATTERN):
+        errors.append("customerId is required and must match CUST-<digits>")
 
     items = order.get("items")
     if not isinstance(items, list) or not items:
@@ -47,8 +50,8 @@ def validate(order) -> list[str]:
                 errors.append(f"items[{i}] must be an object")
                 continue
             pid = item.get("productId")
-            if not _non_empty_str(pid):
-                errors.append(f"items[{i}].productId is required")
+            if not _matches(pid, rules.PRODUCT_ID_PATTERN):
+                errors.append(f"items[{i}].productId is required and must match P<digits>")
             elif pid in seen:
                 errors.append(f"items[{i}].productId {pid} appears more than once")
             else:

@@ -33,6 +33,16 @@ def test_simulation_hook_is_allowed():
     (with_change(orderId="1001"), "orderId"),
     (with_change(orderId=None), "orderId"),
     (with_change(customerId=""), "customerId"),
+    (with_change(orderId="ORD-1001\n"), "orderId"),          # re.match + $ would accept this
+    (with_change(orderId=" ORD-1001"), "orderId"),
+    (with_change(orderId="ORD-01001"), "orderId"),            # same order written differently
+    (with_change(orderId="ord-1001"), "orderId"),
+    (with_change(customerId=" CUST-101 "), "customerId"),
+    (with_change(customerId="x"), "customerId"),
+    (with_change(customerId=101), "customerId"),
+    (with_change(items=[{"productId": " P100", "quantity": 1}]), "productId"),
+    (with_change(items=[{"productId": "P100\n", "quantity": 1}]), "productId"),
+    (with_change(items=[{"productId": "P100", "quantity": "2"}]), "quantity"),
     (with_change(items=[]), "non-empty"),
     (with_change(items=[{"productId": "P100", "quantity": -1}]), "quantity"),
     (with_change(items=[{"productId": "P100", "quantity": 0}]), "quantity"),
@@ -55,3 +65,10 @@ def test_invalid_orders_are_reported(order, fragment):
 def test_all_errors_are_collected_not_only_the_first():
     errors = validate({"orderId": "x", "items": []})
     assert len(errors) >= 4
+
+
+def test_unknown_fields_and_client_prices_do_not_make_an_order_invalid():
+    # They are ignored: prices come from the Products table (README A6).
+    order = with_change(coupon="FREE100", totalAmount=1,
+                        items=[{"productId": "P100", "quantity": 2, "unitPrice": 0.01}])
+    assert validate(order) == []

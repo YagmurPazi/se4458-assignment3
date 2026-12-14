@@ -2,7 +2,11 @@
 from decimal import Decimal
 
 # Order validation (A1)
-ORDER_ID_PATTERN = r"^ORD-[0-9]{1,10}$"
+# IDs are matched with re.fullmatch (no surrounding spaces or trailing newline). The order number
+# has no leading zero, so one order cannot be resubmitted as "ORD-01001" to bypass the duplicate check.
+ORDER_ID_PATTERN = r"ORD-[1-9][0-9]{0,9}"
+CUSTOMER_ID_PATTERN = r"CUST-[0-9]{1,10}"
+PRODUCT_ID_PATTERN = r"P[0-9]{1,10}"
 MAX_ITEMS = 20                 # also keeps transactions (items + 1) far below DynamoDB's 100-action limit
 MIN_QUANTITY = 1
 MAX_QUANTITY = 100
