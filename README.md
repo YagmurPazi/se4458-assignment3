@@ -67,6 +67,22 @@ S3, EventBridge, EventBridge Scheduler, SQS (dead-letter queue), CloudWatch Logs
 | DynamoDB | `se4458-Customers`, `-Products`, `-Orders` (+GSI), `-Payments` | Persistent data (Section 4) |
 | CloudWatch | log groups (30 days), dashboard `se4458-order-processing`, 2 saved Logs Insights queries | Monitoring (Section 6) |
 
+**Event filtering and protection against recursive executions**
+
+The assignment requires that the rule starts the workflow only for relevant events. Four layers do this:
+
+1. **Event pattern.** The rule matches only `source: aws.s3`, `detail-type: Object Created`, the orders
+   bucket by name, and object keys matching `incoming/*.json`
+   ([`config/eventbridge-rule.json`](config/eventbridge-rule.json)). Deletions, other buckets, other folders
+   and other file types never start an execution.
+2. **Separate reports bucket.** The reporting workflow writes to `se4458-reports-<account>`, which the rule
+   does not match, so writing a report can never start the order workflow.
+3. **Nothing writes into `incoming/`.** No Lambda function or workflow step writes to the orders bucket
+   (the functions only have read access to it), so processing an order cannot create a new order event.
+4. **Idempotency gate.** If the same order arrives twice (a second upload, or EventBridge delivering an event
+   twice, which it may do), `RegisterOrder` stops the second execution at `DuplicateIgnored` before any
+   payment or stock change (T8).
+
 **Lambda functions and their responsibilities**
 
 | Function | Responsibility | Reads / writes |
@@ -136,9 +152,11 @@ PersistenceFailed (Fail)   – the rejection could not be written after retries
 
 **Data passed between states.** Every step writes its result to its own field with `ResultPath`, so the
 whole history of the order stays in the state and later steps can use earlier results:
-`$.source`, `$.order`, `$.validation`, `$.registration`, `$.checks {customer, items[]}`, `$.pricing`,
-`$.reservation`, `$.payment`, `$.commit`, `$.error`, `$.rejection {reason, failedStep, details}`.
-`Initialize` creates these fields up front so a reference to a step that did not run never fails.
+`$.source`, `$.executionArn`, `$.order`, `$.validation`, `$.registration`, `$.checks {customer, items[]}`,
+`$.pricing`, `$.reservation`, `$.payment`, `$.commit`, `$.notification`; on failure paths also `$.error`,
+`$.rejection {reason, failedStep, details}`, `$.release`, `$.refund` and `$.rejectResult`.
+`Initialize` creates the fields that later steps read (`order` … `payment`) as empty values, so a reference to
+a step that did not run never fails.
 All rejection paths set `$.rejection` and meet in one `RejectOrder` task; `OrderRejected` takes its error
 code and cause from it (`ErrorPath`, `CausePath`), so the console shows *why* and *where* an order failed.
 
@@ -357,6 +375,7 @@ full table with execution IDs: [`tests/test-results.md`](tests/test-results.md).
 | T11 | Scheduled workflow | scheduler enabled | Report generated automatically | Scheduler run at 10:30 UTC; report 12 / 6 / 6 / $2642 = database | ✅ |
 | T12 | Extra: last unit, two orders at once | `T12a/b_last_unit.json` uploaded in parallel | One confirmed, one rejected | ORD-1201 confirmed, ORD-1202 rejected; P300 0/0/0 | ✅ |
 | T13 | Extra: notification failure | `T13_notification_failure.json` | Confirmed, payment once | CONFIRMED, notification FAILED, 1 payment attempt | ✅ |
+| T14 | Extra: event filter | T1 content uploaded as `notes/T1_valid.json`, `manual/T1_valid.json`, `incoming/T1_valid.txt`, `incoming/T1_valid.JSON` | No execution started | 0 executions started (checked 25 s after the uploads, 2026-12-14 14:45 UTC); files deleted afterwards | ✅ |
 
 Unit tests (`tests/unit`, 37 tests): validation rules, pricing (discount boundary at $500, express), payment
 simulation, report window and summary.
