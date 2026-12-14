@@ -392,7 +392,7 @@ se4458-assignment3/
 ├── scripts/
 │   ├── seed_db.py  reset_db.py  change_price.py
 │   ├── aws_env.py  smoke_lambdas.py
-│   ├── upload_order.sh  run_scenarios.py
+│   ├── upload_order.py  run_workflow.py  scheduler.py  run_scenarios.py
 │   └── cleanup.sh               # bucket boşalt + sam delete
 ├── tests/
 │   ├── unit/                    # pytest: validate, calculate-total, simülasyon mantığı
@@ -524,6 +524,24 @@ se4458-assignment3/
 3. Boş dönem ve dolu dönem raporlarını S3'te kontrol et.
 
 **Bitti:** Scheduler kendiliğinden çalışıyor, rapor S3'te, sayılar DB ile tutarlı.
+
+**Durum (2026-12-14): ✅ Tamamlandı** (branch `faz-5-reporting`).
+- `statemachines/reporting.asl.json` (STANDARD): GenerateReport (Lambda) → HasOrders (Choice) → [MarkEmptyReport (Pass)]
+  → SaveReport (doğrudan `aws-sdk:s3:putObject`) → ReportGenerated; Catch → ReportFailed. Logging ALL, 30 gün.
+- `template.yaml`: `se4458-reporting` state machine, `se4458-report-schedule` (EventBridge Scheduler, varsayılan **DISABLED**,
+  `cron(0/5 * * * ? *)` Europe/Istanbul, FlexibleTimeWindow OFF, input `{"scheduledTime": "<aws.scheduler.scheduled-time>", "windowMinutes": 5}`,
+  retry 5 / 1 saat), scheduler rolü (yalnızca bu state machine'i başlatabilir). Parametreler: `ReportScheduleState`,
+  `ReportScheduleExpression`, `ReportScheduleTimezone`, `ReportWindowMinutes` (production: `cron(0 23 * * ? *)` + 1440).
+- `scripts/scheduler.py status|on|off|run`: on/off doğrudan schedule'ı günceller; bir sonraki `sam deploy` yine DISABLED yapar.
+- Testler:
+  - Boş dönem: tüm sayılar 0, `note = "No orders processed in this period"`.
+  - Dolu dönem (T1 + T4 + T7 + T8 duplicate): total 3, başarılı 1, ret 2, gelir 395, `rejectionsByReason` CUSTOMER_BLOCKED 1 / PAYMENT_DECLINED 1;
+    duplicate sayılmadı.
+  - **T11 (otomatik):** scheduler açıldı → 13:20 (İstanbul) tick'inde kendiliğinden çalıştı; `scheduledTime` 10:20:00Z, pencere
+    10:15–10:20 UTC, rapor `reports/2026/12/14/report-20261214T102000Z.json`, sayılar DB ile aynı. Ardından DISABLED.
+- Yakalanan hata: `Body = States.JsonToString(...)` S3'e çift kodlanmış (tırnaklı) JSON yazıyordu → `Body.$ = $.report`
+  (Step Functions objeyi kendisi serileştiriyor). Hatalı test raporu S3'ten silindi.
+- Not: `scheduledTime` gerçek başlama değil planlanan zaman olduğu için (çalışma ~28 sn gecikti) pencereler boşluksuz/çakışmasız kalıyor.
 
 ### Faz 6 — Test ve gözlem
 1. `run_scenarios.py` ile T1–T13 → `test-results.md`.

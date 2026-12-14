@@ -1,0 +1,70 @@
+{
+  "Comment": "SE 4458 - Scheduled reporting workflow (STANDARD). Started by EventBridge Scheduler with input {\"scheduledTime\": \"<aws.scheduler.scheduled-time>\", \"windowMinutes\": n}. Summarises orders finalised in [scheduledTime - windowMinutes, scheduledTime) and stores the report in S3.",
+  "QueryLanguage": "JSONPath",
+  "StartAt": "GenerateReport",
+  "States": {
+    "GenerateReport": {
+      "Type": "Task",
+      "Comment": "Queries ProcessedDateIndex for the window and builds the summary (counts, revenue, timestamp).",
+      "Resource": "${GenerateReportFunctionArn}",
+      "TimeoutSeconds": 60,
+      "Retry": [
+        {
+          "ErrorEquals": ["Lambda.ServiceException", "Lambda.AWSLambdaException", "Lambda.SdkClientException", "Lambda.TooManyRequestsException"],
+          "IntervalSeconds": 2, "MaxAttempts": 3, "BackoffRate": 2, "JitterStrategy": "FULL"
+        }
+      ],
+      "Catch": [
+        { "ErrorEquals": ["States.ALL"], "ResultPath": "$.error", "Next": "ReportFailed" }
+      ],
+      "Next": "HasOrders"
+    },
+
+    "HasOrders": {
+      "Type": "Choice",
+      "Choices": [
+        { "Variable": "$.orderCount", "NumericEquals": 0, "Next": "MarkEmptyReport" }
+      ],
+      "Default": "SaveReport"
+    },
+
+    "MarkEmptyReport": {
+      "Type": "Pass",
+      "Comment": "An empty period still produces a report (all zeros) so a missing report always means a failure (assumption A13).",
+      "Result": "No orders processed in this period",
+      "ResultPath": "$.report.note",
+      "Next": "SaveReport"
+    },
+
+    "SaveReport": {
+      "Type": "Task",
+      "Comment": "Direct S3 SDK integration (no Lambda needed to write a file).",
+      "Resource": "arn:aws:states:::aws-sdk:s3:putObject",
+      "Parameters": {
+        "Bucket": "${ReportsBucketName}",
+        "Key.$": "$.s3Key",
+        "Body.$": "$.report",
+        "ContentType": "application/json"
+      },
+      "ResultPath": "$.saved",
+      "Retry": [
+        { "ErrorEquals": ["States.ALL"], "IntervalSeconds": 2, "MaxAttempts": 3, "BackoffRate": 2, "JitterStrategy": "FULL" }
+      ],
+      "Catch": [
+        { "ErrorEquals": ["States.ALL"], "ResultPath": "$.error", "Next": "ReportFailed" }
+      ],
+      "Next": "ReportGenerated"
+    },
+
+    "ReportGenerated": {
+      "Type": "Succeed"
+    },
+
+    "ReportFailed": {
+      "Type": "Fail",
+      "Comment": "Report could not be generated or stored; the next scheduled run is independent.",
+      "ErrorPath": "$.error.Error",
+      "CausePath": "$.error.Cause"
+    }
+  }
+}
