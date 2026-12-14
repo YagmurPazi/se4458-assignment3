@@ -422,7 +422,7 @@ se4458-assignment3/
 **Bitti:** `aws sts get-caller-identity` doğru projeyi gösteriyor, region belli, `sam --version` çalışıyor, MFA ve bütçe aktif.
 
 **Durum (2026-12-12): ✅ Tamamlandı.**
-- Hesap `504016727703`, rol `AccountFullAccessRole` (aws login, profil `se4458`), region `eu-north-1`.
+- Hesap `<ACCOUNT_ID>`, rol `AccountFullAccessRole` (aws login, profil `se4458`), region `eu-north-1`.
 - Builder ID MFA (TOTP) kayıtlı; bütçe `se4458-monthly-budget` ($5/ay) aktif.
 - Lambda concurrent executions kotası: **400** (yeterli).
 - Lambda, Step Functions, DynamoDB, S3, EventBridge, Scheduler, CloudFormation API'leri erişilebilir (list çağrıları başarılı). Scheduler'da kaynak oluşturma Faz 5'te fiilen doğrulanacak.
@@ -436,7 +436,7 @@ se4458-assignment3/
 **Bitti:** Tablolar ve bucket'lar AWS'de, seed verisi görünüyor, ilk commit.
 
 **Durum (2026-12-12): ✅ Tamamlandı.**
-- Stack `se4458-order-processing` (eu-north-1): 4 tablo (`ProcessedDateIndex` ACTIVE), `se4458-orders-504016727703` (EventBridge açık), `se4458-reports-504016727703`.
+- Stack `se4458-order-processing` (eu-north-1): 4 tablo (`ProcessedDateIndex` ACTIVE), `se4458-orders-<ACCOUNT_ID>` (EventBridge açık), `se4458-reports-<ACCOUNT_ID>`.
 - Seed yüklendi: 3 müşteri, 4 ürün. `scripts/seed_db.py`, `scripts/reset_db.py`.
 - Lokal araçlar `.venv` içinde (`requirements-dev.txt`); `aws login` oturumu için `boto3[crt]` gerekli.
 - Shared Lambda layer Faz 2'ye kaydırıldı (içeriği Lambda'larla birlikte yazılacak).
@@ -578,6 +578,18 @@ se4458-assignment3/
 4. Secret taraması: `git grep -iE "AKIA|secret|password"`.
 
 **Bitti:** README hocanın istediği tüm başlıkları içeriyor, repo erişilebilir.
+
+**Durum (2026-12-14): 🟡 Dokümanlar tamam** (branch `faz-7-docs`); GitHub repo ve video linki bekliyor.
+- `README.md` (İngilizce): §13'teki 12 başlık + Cost Analysis + Repository Structure. Varsayımlar A1–A19 beşli formatta;
+  Q1–Q5 gerçek sistemle (ölçülen geçiş sayıları, Service Quotas değerleri: StartExecution 800/150 sn⁻¹,
+  StateTransition 800/800 sn⁻¹, Lambda concurrency 400) cevaplandı.
+- Maliyet: liste fiyatları (us-east-1 referans), proje gerçek kullanımı < $1, 100k sipariş/saat ≈ $56/saat (Standard ≈ $50),
+  Express ≈ $0.60/saat → Q1'de Standard üst + Express alt workflow önerisi.
+- `docs/architecture.svg` (elle çizilmiş SVG, GitHub'da doğrudan görünür). draw.io yerine SVG seçildi; kullanıcı gözden geçirecek.
+- `config/eventbridge-rule.json`, `config/scheduler.json`: deploy edilmiş yapılandırmadan dışa aktarıldı (hesap no → `<ACCOUNT_ID>`).
+- `db/data-model.md`: tablolar, alanlar, stok modeli, GSI, örnek kayıtlar (gerçek T1/T7 kayıtlarından), erişim kalıpları.
+- Secret taraması temiz; hesap numarası PLAN.md'de `<ACCOUNT_ID>` ile değiştirildi (önceki commit'lerde duruyor; kimlik bilgisi değil).
+- Kalan: GitHub repo (kullanıcı), README'ye video linki (Faz 8), `docs/screenshots/` (kullanıcıyla).
 
 ### Faz 8 — Video
 1. `docs/demo-script.md` (§14) → prova.

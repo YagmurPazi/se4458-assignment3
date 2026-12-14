@@ -1,0 +1,180 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 800" width="1280" height="800" font-family="Helvetica, Arial, sans-serif">
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#333"/>
+    </marker>
+    <marker id="arrow-grey" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#888"/>
+    </marker>
+    <style>
+      .title { font-size: 15px; font-weight: bold; fill: #fff; }
+      .sub { font-size: 12px; fill: #fff; }
+      .body { font-size: 12px; fill: #222; }
+      .small { font-size: 11px; fill: #444; }
+      .label { font-size: 11px; fill: #333; }
+      .flow { stroke: #333; stroke-width: 1.6; fill: none; marker-end: url(#arrow); }
+      .obs { stroke: #888; stroke-width: 1.2; fill: none; stroke-dasharray: 5 4; marker-end: url(#arrow-grey); }
+      .head { rx: 6; }
+      .panel { fill: #fff; stroke-width: 1.5; rx: 8; }
+    </style>
+  </defs>
+
+  <rect width="1280" height="800" fill="#f7f8fa"/>
+  <text x="30" y="32" font-size="20" font-weight="bold" fill="#232f3e">SE 4458 Assignment 3 – Serverless Order Processing on AWS (eu-north-1)</text>
+  <text x="30" y="52" class="small">Everything below is one AWS SAM stack (template.yaml). Solid arrows: data / control flow. Dashed arrows: logs and metrics.</text>
+
+  <!-- ============ ORDER PATH ============ -->
+  <!-- Client -->
+  <rect x="30" y="95" width="140" height="80" class="panel" stroke="#232f3e"/>
+  <rect x="30" y="95" width="140" height="26" fill="#232f3e" class="head"/>
+  <text x="100" y="113" text-anchor="middle" class="title">Client</text>
+  <text x="100" y="143" text-anchor="middle" class="body">Upload order JSON</text>
+  <text x="100" y="160" text-anchor="middle" class="small">upload_order.py / CLI</text>
+
+  <!-- S3 orders -->
+  <rect x="210" y="85" width="200" height="100" class="panel" stroke="#3f8624"/>
+  <rect x="210" y="85" width="200" height="26" fill="#3f8624" class="head"/>
+  <text x="310" y="103" text-anchor="middle" class="title">Amazon S3</text>
+  <text x="310" y="131" text-anchor="middle" class="body">se4458-orders-&lt;account&gt;</text>
+  <text x="310" y="149" text-anchor="middle" class="body">incoming/*.json</text>
+  <text x="310" y="170" text-anchor="middle" class="small">EventBridge notifications on</text>
+
+  <!-- EventBridge rule -->
+  <rect x="450" y="75" width="230" height="130" class="panel" stroke="#e7157b"/>
+  <rect x="450" y="75" width="230" height="26" fill="#e7157b" class="head"/>
+  <text x="565" y="93" text-anchor="middle" class="title">Amazon EventBridge</text>
+  <text x="565" y="121" text-anchor="middle" class="body">Rule se4458-order-uploaded</text>
+  <text x="565" y="139" text-anchor="middle" class="small">aws.s3 · Object Created</text>
+  <text x="565" y="155" text-anchor="middle" class="small">bucket = orders bucket</text>
+  <text x="565" y="171" text-anchor="middle" class="small">key wildcard incoming/*.json</text>
+  <text x="565" y="191" text-anchor="middle" class="small">InputTransformer → {source:{bucket,key}}</text>
+
+  <!-- DLQ -->
+  <rect x="470" y="245" width="190" height="62" class="panel" stroke="#e7157b" stroke-dasharray="4 3"/>
+  <text x="565" y="268" text-anchor="middle" class="body" font-weight="bold">Amazon SQS (DLQ)</text>
+  <text x="565" y="286" text-anchor="middle" class="small">se4458-eventbridge-dlq</text>
+  <text x="565" y="300" text-anchor="middle" class="small">failed starts after 24 h retry</text>
+
+  <path d="M170,135 L206,135" class="flow"/>
+  <path d="M410,135 L446,135" class="flow"/>
+  <text x="428" y="127" text-anchor="middle" class="label">event</text>
+  <path d="M565,205 L565,241" class="flow" stroke-dasharray="4 3"/>
+
+  <!-- Order workflow -->
+  <rect x="720" y="70" width="340" height="360" class="panel" stroke="#b0084d"/>
+  <rect x="720" y="70" width="340" height="26" fill="#b0084d" class="head"/>
+  <text x="890" y="88" text-anchor="middle" class="title">Step Functions (Standard) – order workflow</text>
+  <text x="732" y="118" class="body">1  LoadOrder → ValidateOrder → ◇ IsOrderValid</text>
+  <text x="732" y="140" class="body">2  RegisterOrder → ◇ IsDuplicate → DuplicateIgnored</text>
+  <text x="732" y="162" class="body">3  Parallel: CheckCustomer ‖ Map: CheckProduct × item</text>
+  <text x="732" y="184" class="body">4  ◇ CanFulfill → CalculateTotal (discount, delivery)</text>
+  <text x="732" y="206" class="body">5  ReserveInventory → ProcessPayment (Retry)</text>
+  <text x="732" y="228" class="body">6  CommitOrder → SendConfirmation → OrderConfirmed</text>
+  <line x1="732" y1="244" x2="1048" y2="244" stroke="#ddd"/>
+  <text x="732" y="264" class="body" font-weight="bold">Rejection (Catch / Choice)</text>
+  <text x="732" y="284" class="small">Set&lt;reason&gt; → RejectOrder → SendRejectionNotice → OrderRejected (Fail)</text>
+  <text x="732" y="306" class="body" font-weight="bold">Compensation</text>
+  <text x="732" y="326" class="small">payment failed → ReleaseInventory</text>
+  <text x="732" y="342" class="small">error after payment → RefundPayment → ReleaseInventory</text>
+  <text x="732" y="364" class="body" font-weight="bold">Notification failure</text>
+  <text x="732" y="384" class="small">Retry ×2 → MarkNotificationFailed → OrderConfirmed</text>
+  <text x="732" y="414" class="small">Every Lambda task: Retry on Lambda.* errors (×3, jitter)</text>
+
+  <path d="M680,135 L716,135" class="flow"/>
+  <text x="698" y="127" text-anchor="middle" class="label">start</text>
+
+  <!-- Lambdas -->
+  <rect x="720" y="465" width="340" height="135" class="panel" stroke="#ed7100"/>
+  <rect x="720" y="465" width="340" height="26" fill="#ed7100" class="head"/>
+  <text x="890" y="483" text-anchor="middle" class="title">AWS Lambda (Python 3.13, arm64) – 13 + 1</text>
+  <text x="732" y="511" class="small">load-order · validate-order · register-order</text>
+  <text x="732" y="528" class="small">check-customer · check-product · calculate-total</text>
+  <text x="732" y="545" class="small">reserve-inventory · process-payment · commit-order</text>
+  <text x="732" y="562" class="small">release-inventory · refund-payment · reject-order</text>
+  <text x="732" y="579" class="small">send-notification   (+ generate-report for reports)</text>
+  <text x="732" y="594" class="small">shared layer: errors, DynamoDB helpers, money, rules</text>
+
+  <path d="M890,430 L890,461" class="flow"/>
+  <text x="898" y="450" class="label">invoke</text>
+
+  <!-- DynamoDB -->
+  <rect x="1100" y="420" width="160" height="200" class="panel" stroke="#2e27ad"/>
+  <rect x="1100" y="420" width="160" height="26" fill="#2e27ad" class="head"/>
+  <text x="1180" y="438" text-anchor="middle" class="title">Amazon DynamoDB</text>
+  <text x="1112" y="466" class="body">Customers</text>
+  <text x="1112" y="484" class="body">Products</text>
+  <text x="1112" y="500" class="small">  onHand / available / reserved</text>
+  <text x="1112" y="520" class="body">Orders</text>
+  <text x="1112" y="536" class="small">  + GSI ProcessedDateIndex</text>
+  <text x="1112" y="556" class="body">Payments</text>
+  <text x="1112" y="572" class="small">  key orderId = idempotency</text>
+  <text x="1112" y="600" class="small">on-demand, transactions</text>
+
+  <path d="M1060,532 L1096,532" class="flow"/>
+  <text x="1078" y="524" text-anchor="middle" class="label">r/w</text>
+
+  <!-- CloudWatch -->
+  <rect x="1100" y="70" width="160" height="150" class="panel" stroke="#e7157b"/>
+  <rect x="1100" y="70" width="160" height="26" fill="#e7157b" class="head"/>
+  <text x="1180" y="88" text-anchor="middle" class="title">CloudWatch</text>
+  <text x="1112" y="116" class="small">Logs: JSON Lambda logs,</text>
+  <text x="1112" y="131" class="small">workflow logs (ALL), 30 days</text>
+  <text x="1112" y="153" class="small">Dashboard</text>
+  <text x="1112" y="168" class="small">se4458-order-processing</text>
+  <text x="1112" y="190" class="small">Logs Insights queries:</text>
+  <text x="1112" y="205" class="small">rejections by failed step</text>
+
+  <path d="M1060,150 L1096,150" class="obs"/>
+  <path d="M1060,500 C1080,480 1080,250 1110,224" class="obs"/>
+
+  <!-- ============ REPORTING PATH ============ -->
+  <rect x="30" y="660" width="210" height="100" class="panel" stroke="#e7157b"/>
+  <rect x="30" y="660" width="210" height="26" fill="#e7157b" class="head"/>
+  <text x="135" y="678" text-anchor="middle" class="title">EventBridge Scheduler</text>
+  <text x="135" y="706" text-anchor="middle" class="body">se4458-report-schedule</text>
+  <text x="135" y="724" text-anchor="middle" class="small">cron(0/5 * * * ? *) Europe/Istanbul</text>
+  <text x="135" y="742" text-anchor="middle" class="small">DISABLED by default</text>
+
+  <rect x="290" y="650" width="380" height="120" class="panel" stroke="#b0084d"/>
+  <rect x="290" y="650" width="380" height="26" fill="#b0084d" class="head"/>
+  <text x="480" y="668" text-anchor="middle" class="title">Step Functions (Standard) – reporting workflow</text>
+  <text x="302" y="698" class="body">GenerateReport → ◇ HasOrders → [MarkEmptyReport]</text>
+  <text x="302" y="718" class="body">→ SaveReport (S3 putObject, no Lambda) → ReportGenerated</text>
+  <text x="302" y="740" class="small">window [scheduledTime − 5 min, scheduledTime)</text>
+  <text x="302" y="756" class="small">Catch → ReportFailed (Fail)</text>
+
+  <path d="M240,710 L286,710" class="flow"/>
+  <text x="263" y="702" text-anchor="middle" class="label">start</text>
+
+  <rect x="720" y="650" width="200" height="60" class="panel" stroke="#ed7100"/>
+  <text x="820" y="674" text-anchor="middle" class="body" font-weight="bold">generate-report Lambda</text>
+  <text x="820" y="693" text-anchor="middle" class="small">Query ProcessedDateIndex</text>
+  <path d="M670,680 L716,680" class="flow"/>
+  <path d="M920,670 C1010,670 1150,660 1170,624" class="flow"/>
+  <text x="1040" y="660" class="label">Query GSI</text>
+
+  <rect x="1060" y="700" width="200" height="70" class="panel" stroke="#3f8624"/>
+  <rect x="1060" y="700" width="200" height="24" fill="#3f8624" class="head"/>
+  <text x="1160" y="717" text-anchor="middle" class="title">Amazon S3</text>
+  <text x="1160" y="742" text-anchor="middle" class="body">se4458-reports-&lt;account&gt;</text>
+  <text x="1160" y="759" text-anchor="middle" class="small">reports/YYYY/MM/DD/report-*.json</text>
+  <path d="M670,745 C800,760 950,745 1056,738" class="flow"/>
+  <text x="860" y="770" class="label">put report</text>
+
+  <!-- Recursion note -->
+  <rect x="30" y="345" width="640" height="100" fill="#fff8e1" stroke="#e0b000" rx="8"/>
+  <text x="44" y="368" class="body" font-weight="bold">No unnecessary or recursive executions</text>
+  <text x="44" y="388" class="small">1. The rule only matches the orders bucket and keys incoming/*.json (other folders and .txt files are ignored).</text>
+  <text x="44" y="405" class="small">2. Reports are written to a different bucket.   3. No Lambda or workflow ever writes to incoming/.</text>
+  <text x="44" y="422" class="small">4. A second upload of the same orderId is stopped by RegisterOrder (DuplicateIgnored): no second payment</text>
+  <text x="44" y="437" class="small">    and no second stock deduction, even if EventBridge delivers the same event twice.</text>
+
+  <!-- Data rules note -->
+  <rect x="30" y="470" width="640" height="130" fill="#eef4ff" stroke="#2e27ad" rx="8"/>
+  <text x="44" y="493" class="body" font-weight="bold">Stock model: reserve → pay → commit (release on failure)</text>
+  <text x="44" y="513" class="small">ReserveInventory: one DynamoDB transaction, condition availableQuantity ≥ q for every item.</text>
+  <text x="44" y="530" class="small">When two orders race for the last unit, exactly one transaction succeeds; the other is rejected before payment.</text>
+  <text x="44" y="547" class="small">CommitOrder: order CONFIRMED + price snapshot + stock deduction in one transaction.</text>
+  <text x="44" y="564" class="small">Physical stock (onHandQuantity) changes only for successfully completed orders.</text>
+  <text x="44" y="585" class="small">Prices are copied into the order at pricing time, so later price changes never change completed orders.</text>
+</svg>

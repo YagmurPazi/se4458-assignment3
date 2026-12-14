@@ -1,0 +1,21 @@
+{
+  "_comment": "Exported from the deployed stack (aws scheduler get-schedule). Source of truth: template.yaml (ReportSchedule). State is DISABLED by default; enable with scripts/scheduler.py on. Production: ScheduleExpression cron(0 23 * * ? *) with windowMinutes 1440.",
+  "Name": "se4458-report-schedule",
+  "GroupName": "default",
+  "State": "DISABLED",
+  "Description": "Starts the reporting workflow at regular intervals",
+  "ScheduleExpression": "cron(0/5 * * * ? *)",
+  "ScheduleExpressionTimezone": "Europe/Istanbul",
+  "FlexibleTimeWindow": {
+    "Mode": "OFF"
+  },
+  "Target": {
+    "Arn": "arn:aws:states:eu-north-1:<ACCOUNT_ID>:stateMachine:se4458-reporting",
+    "RoleArn": "arn:aws:iam::<ACCOUNT_ID>:role/se4458-order-processing-ReportScheduleRole-VsPSuNIo4SLB",
+    "RetryPolicy": {
+      "MaximumEventAgeInSeconds": 3600,
+      "MaximumRetryAttempts": 5
+    },
+    "Input": "{\"scheduledTime\": \"<aws.scheduler.scheduled-time>\", \"windowMinutes\": 5}"
+  }
+}
