@@ -471,6 +471,31 @@ se4458-assignment3/
 
 **Bitti:** Elle başlatılan execution'larda başarılı ve ret yolları doğru, DB doğru güncelleniyor.
 
+**Durum (2026-12-14): ✅ Tamamlandı** (branch `faz-3-order-workflow`).
+- State machine `se4458-order-processing` (STANDARD) deploy edildi; logging ALL → `/aws/vendedlogs/states/se4458-order-processing`.
+- `scripts/run_workflow.py` ile (EventBridge'siz, dosya S3 `manual/` altına yüklenip StartExecution) 13 senaryo:
+
+| Test | Sonuç | Son state | DB |
+|---|---|---|---|
+| T1 | SUCCEEDED | OrderConfirmed | CONFIRMED, 395, COMMITTED |
+| T2 | FAILED `INVALID_ORDER` | OrderRejected | REJECTED @ValidateOrder |
+| T2b | FAILED `INVALID_FORMAT` | OrderRejected | `INVALID-T2b_not_json` @LoadOrder |
+| T3 | FAILED `INSUFFICIENT_STOCK` | OrderRejected | REJECTED @CheckProduct |
+| T4 | FAILED `CUSTOMER_BLOCKED` | OrderRejected | REJECTED @CheckCustomer |
+| T5 | SUCCEEDED | OrderConfirmed | 1437 (1580 − %10 + 15) |
+| T6 | SUCCEEDED | OrderConfirmed | ödeme 3 deneme (2 transient + 1 başarı) |
+| T7 | FAILED `PAYMENT_DECLINED` | OrderRejected | reservation RELEASED |
+| T8 | SUCCEEDED | DuplicateIgnored | T1 kaydı değişmedi |
+| T10 | SUCCEEDED | OrderConfirmed | 150 |
+| T13 | SUCCEEDED | OrderConfirmed | CONFIRMED, notificationStatus FAILED |
+| T12a/b (paralel) | 1 SUCCEEDED + 1 FAILED `INSUFFICIENT_STOCK` | — | P300 0/0/0, eksi stok yok |
+
+- Son stok kontrolü: P100 95, P200 46, P300 0, P400 9; tüm `reservedQuantity` = 0.
+- JSONata Choice/Pass state'leri sorunsuz çalıştı → yedek plana gerek kalmadı.
+- Ölçülen state geçişi (maliyet analizi için): başarılı sipariş ~18–22, ret 6–20, duplicate 7. Retry denemeleri de geçiş sayılır.
+- Not: Doğrulamada (T2) ve dosya formatında (T2b) reddedilen siparişlerde müşteri sorgulanmadığı için ret bildirimi
+  `SKIPPED_NO_CONTACT` olur (geçersiz dosyadaki customerId'ye güvenilmez). README Known Limitations'a yazılacak.
+
 ### Faz 4 — S3 → EventBridge tetikleme
 1. Rule + InputTransformer + SFN hedef rolü.
 2. (Ops.) Hedef retry policy + DLQ.
@@ -532,8 +557,12 @@ se4458-assignment3/
    - Q3 Paralel vs sıralı: Parallel/Map dalları ve bağımlılık zinciri
    - Q4 100k/saat: hesap kotaları (StartExecution, state transition, Lambda concurrency; değerler Service Quotas'tan), sıcak ürün, SQS tamponu + DLQ, FIFO ile ürün bazlı sıralama
    - Q5 Tutarlılık: T12 sonuçları, rezervasyon + commit transaction'ı, telafi yolu
-10. Known Limitations
-11. Demo Video Link
+10. Cost Analysis (hocanın isteği, 2026-12-14): neden AWS (Azure Logic Apps yerine), kullanılan servislerin
+    fiyatlandırması (eu-north-1), bu projenin gerçek maliyeti (ölçülen geçiş sayıları × çalıştırma sayısı, Lambda, DynamoDB
+    on-demand, S3, CloudWatch Logs), 100k sipariş/saat projeksiyonu (Standard ~20 geçiş × 100k = 2M geçiş/saat) ve
+    Express karşılaştırması, maliyeti düşük tutan kararlar (Scheduler DISABLED, 30 gün log, PAY_PER_REQUEST, cleanup, $5 bütçe alarmı)
+11. Known Limitations
+12. Demo Video Link
 
 ---
 

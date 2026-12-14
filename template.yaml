@@ -7,7 +7,8 @@ Description: >
 # ---------------------------------------------------------------------------
 # Faz 1: data layer (DynamoDB tables + S3 buckets)
 # Faz 2: shared layer + 14 Lambda functions (one responsibility each)
-# State machines, the EventBridge rule and the scheduler are added in later
+# Faz 3: order processing state machine
+# The EventBridge rule, reporting workflow and scheduler are added in later
 # phases (see PLAN.md).
 # ---------------------------------------------------------------------------
 
@@ -419,6 +420,84 @@ Resources:
       LogGroupName: !Sub '/aws/lambda/${ProjectPrefix}-generate-report'
       RetentionInDays: !Ref LogRetentionDays
 
+  # -------------------------------------------------------- Step Functions
+  OrderProcessingStateMachine:
+    Type: AWS::Serverless::StateMachine
+    Properties:
+      Name: !Sub '${ProjectPrefix}-order-processing'
+      Type: STANDARD
+      DefinitionUri: statemachines/order-processing.asl.json
+      DefinitionSubstitutions:
+        LoadOrderFunctionArn: !GetAtt LoadOrderFunction.Arn
+        ValidateOrderFunctionArn: !GetAtt ValidateOrderFunction.Arn
+        RegisterOrderFunctionArn: !GetAtt RegisterOrderFunction.Arn
+        CheckCustomerFunctionArn: !GetAtt CheckCustomerFunction.Arn
+        CheckProductFunctionArn: !GetAtt CheckProductFunction.Arn
+        CalculateTotalFunctionArn: !GetAtt CalculateTotalFunction.Arn
+        ReserveInventoryFunctionArn: !GetAtt ReserveInventoryFunction.Arn
+        ProcessPaymentFunctionArn: !GetAtt ProcessPaymentFunction.Arn
+        ReleaseInventoryFunctionArn: !GetAtt ReleaseInventoryFunction.Arn
+        CommitOrderFunctionArn: !GetAtt CommitOrderFunction.Arn
+        RefundPaymentFunctionArn: !GetAtt RefundPaymentFunction.Arn
+        RejectOrderFunctionArn: !GetAtt RejectOrderFunction.Arn
+        SendNotificationFunctionArn: !GetAtt SendNotificationFunction.Arn
+        OrdersTableName: !Ref OrdersTable
+      Logging:
+        Level: ALL
+        IncludeExecutionData: true
+        Destinations:
+          - CloudWatchLogsLogGroup:
+              LogGroupArn: !GetAtt OrderWorkflowLogGroup.Arn
+      Policies:
+        - LambdaInvokePolicy:
+            FunctionName: !Ref LoadOrderFunction
+        - LambdaInvokePolicy:
+            FunctionName: !Ref ValidateOrderFunction
+        - LambdaInvokePolicy:
+            FunctionName: !Ref RegisterOrderFunction
+        - LambdaInvokePolicy:
+            FunctionName: !Ref CheckCustomerFunction
+        - LambdaInvokePolicy:
+            FunctionName: !Ref CheckProductFunction
+        - LambdaInvokePolicy:
+            FunctionName: !Ref CalculateTotalFunction
+        - LambdaInvokePolicy:
+            FunctionName: !Ref ReserveInventoryFunction
+        - LambdaInvokePolicy:
+            FunctionName: !Ref ProcessPaymentFunction
+        - LambdaInvokePolicy:
+            FunctionName: !Ref ReleaseInventoryFunction
+        - LambdaInvokePolicy:
+            FunctionName: !Ref CommitOrderFunction
+        - LambdaInvokePolicy:
+            FunctionName: !Ref RefundPaymentFunction
+        - LambdaInvokePolicy:
+            FunctionName: !Ref RejectOrderFunction
+        - LambdaInvokePolicy:
+            FunctionName: !Ref SendNotificationFunction
+        - DynamoDBCrudPolicy:            # MarkNotificationFailed (direct SDK integration)
+            TableName: !Ref OrdersTable
+        - Statement:                      # required for Step Functions -> CloudWatch Logs delivery
+            - Effect: Allow
+              Action:
+                - logs:CreateLogDelivery
+                - logs:GetLogDelivery
+                - logs:UpdateLogDelivery
+                - logs:DeleteLogDelivery
+                - logs:ListLogDeliveries
+                - logs:PutResourcePolicy
+                - logs:DescribeResourcePolicies
+                - logs:DescribeLogGroups
+              Resource: '*'
+
+  OrderWorkflowLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      LogGroupName: !Sub '/aws/vendedlogs/states/${ProjectPrefix}-order-processing'
+      RetentionInDays: !Ref LogRetentionDays
+
 Outputs:
   CustomersTableName:
     Value: !Ref CustomersTable
@@ -432,3 +511,5 @@ Outputs:
     Value: !Ref OrdersBucket
   ReportsBucketName:
     Value: !Ref ReportsBucket
+  OrderProcessingStateMachineArn:
+    Value: !Ref OrderProcessingStateMachine

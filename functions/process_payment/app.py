@@ -11,7 +11,7 @@ Simulation (test hook in the order JSON, `simulation.payment`):
   PERMANENT_FAILURE -> PaymentDeclinedError
   absent            -> success
 
-Input : {"orderId", "amount", "paymentMethod", "simulation": {...} | null, "retryCount": int}
+Input : {"orderId", "amount", "paymentMethod", "order": {...} | "simulation": {...}, "retryCount": int}
 Output: {"paymentId", "status": "SUCCEEDED", "amount", "attempts", "idempotentReplay": bool}
 """
 import uuid
@@ -55,7 +55,10 @@ def handler(event, context):
     order_id = event["orderId"]
     amount = to_money(event["amount"])
     retry_count = int(event.get("retryCount") or 0)
-    mode = (event.get("simulation") or {}).get("payment")
+    # The workflow passes the whole order (its optional `simulation` field cannot be
+    # referenced with JSONPath when absent); direct calls may pass `simulation`.
+    simulation = event.get("simulation") or (event.get("order") or {}).get("simulation") or {}
+    mode = simulation.get("payment")
     table = db.payments()
     now = iso(utc_now())
 
