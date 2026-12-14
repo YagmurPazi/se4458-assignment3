@@ -10,6 +10,7 @@ Description: >
 # Faz 3: order processing state machine
 # Faz 4: S3 -> EventBridge rule that starts the order workflow
 # Faz 5: reporting state machine + EventBridge Scheduler (DISABLED by default)
+# Faz 6: CloudWatch dashboard and saved Logs Insights queries
 # ---------------------------------------------------------------------------
 
 Parameters:
@@ -704,6 +705,113 @@ Resources:
                 Action: states:StartExecution
                 Resource: !Ref ReportingStateMachine
 
+  # ---------------------------------------------------------------------------
+  # Monitoring (Faz 6) - one dashboard + saved Logs Insights queries
+  # ---------------------------------------------------------------------------
+  MonitoringDashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: !Sub '${ProjectPrefix}-order-processing'
+      DashboardBody: !Sub |
+        {
+          "widgets": [
+            {
+              "type": "metric", "x": 0, "y": 0, "width": 8, "height": 6,
+              "properties": {
+                "title": "Order workflow executions", "region": "${AWS::Region}", "view": "timeSeries",
+                "stat": "Sum", "period": 300,
+                "metrics": [
+                  ["AWS/States", "ExecutionsStarted", "StateMachineArn", "${OrderProcessingStateMachine}"],
+                  [".", "ExecutionsSucceeded", ".", "."],
+                  [".", "ExecutionsFailed", ".", ".", {"label": "ExecutionsFailed (rejected orders end in Fail)"}]
+                ]
+              }
+            },
+            {
+              "type": "metric", "x": 8, "y": 0, "width": 8, "height": 6,
+              "properties": {
+                "title": "S3 upload -> EventBridge -> workflow", "region": "${AWS::Region}", "view": "timeSeries",
+                "stat": "Sum", "period": 300,
+                "metrics": [
+                  ["AWS/Events", "TriggeredRules", "RuleName", "${OrderUploadedRule}"],
+                  [".", "Invocations", ".", "."],
+                  [".", "FailedInvocations", ".", "."],
+                  ["AWS/SQS", "ApproximateNumberOfMessagesVisible", "QueueName", "${OrderTriggerDLQ.QueueName}", {"label": "DLQ messages", "stat": "Maximum"}]
+                ]
+              }
+            },
+            {
+              "type": "metric", "x": 16, "y": 0, "width": 8, "height": 6,
+              "properties": {
+                "title": "Reporting workflow executions (scheduler)", "region": "${AWS::Region}", "view": "timeSeries",
+                "stat": "Sum", "period": 300,
+                "metrics": [
+                  ["AWS/States", "ExecutionsStarted", "StateMachineArn", "${ReportingStateMachine}"],
+                  [".", "ExecutionsSucceeded", ".", "."],
+                  [".", "ExecutionsFailed", ".", "."]
+                ]
+              }
+            },
+            {
+              "type": "metric", "x": 0, "y": 6, "width": 12, "height": 6,
+              "properties": {
+                "title": "Lambda errors and throttles (all ${ProjectPrefix} functions)", "region": "${AWS::Region}",
+                "view": "timeSeries", "period": 300,
+                "metrics": [
+                  [{"expression": "SEARCH('{AWS/Lambda,FunctionName} MetricName=\"Errors\" ${ProjectPrefix}-', 'Sum', 300)", "id": "errors"}],
+                  [{"expression": "SEARCH('{AWS/Lambda,FunctionName} MetricName=\"Throttles\" ${ProjectPrefix}-', 'Sum', 300)", "id": "throttles"}]
+                ]
+              }
+            },
+            {
+              "type": "log", "x": 12, "y": 6, "width": 12, "height": 6,
+              "properties": {
+                "title": "Rejected orders by reason and failed step", "region": "${AWS::Region}", "view": "table",
+                "query": "SOURCE '/aws/lambda/${ProjectPrefix}-reject-order' | fields reason, failedStep | filter message = \"Order rejected\" | stats count(*) as orders by reason, failedStep | sort orders desc"
+              }
+            },
+            {
+              "type": "log", "x": 0, "y": 12, "width": 24, "height": 7,
+              "properties": {
+                "title": "Recent order outcomes, retries and handled failures", "region": "${AWS::Region}", "view": "table",
+                "query": "SOURCE '/aws/lambda/${ProjectPrefix}-commit-order' | SOURCE '/aws/lambda/${ProjectPrefix}-reject-order' | SOURCE '/aws/lambda/${ProjectPrefix}-process-payment' | SOURCE '/aws/lambda/${ProjectPrefix}-reserve-inventory' | SOURCE '/aws/lambda/${ProjectPrefix}-register-order' | SOURCE '/aws/lambda/${ProjectPrefix}-send-notification' | fields @timestamp, step, orderId, message, reason, failedStep | filter message in [\"Order confirmed, inventory updated\", \"Order rejected\", \"Duplicate order submission ignored\"] or level like /WARN/ | sort @timestamp desc | limit 30"
+              }
+            }
+          ]
+        }
+
+  RejectionsByStepQuery:
+    Type: AWS::Logs::QueryDefinition
+    Properties:
+      Name: !Sub '${ProjectPrefix}/rejections-by-failed-step'
+      LogGroupNames:
+        - !Sub '/aws/lambda/${ProjectPrefix}-reject-order'
+      QueryString: |
+        fields @timestamp, orderId, reason, failedStep
+        | filter message = "Order rejected"
+        | stats count(*) as orders by reason, failedStep
+        | sort orders desc
+
+  OrderTimelineQuery:
+    Type: AWS::Logs::QueryDefinition
+    Properties:
+      Name: !Sub '${ProjectPrefix}/order-timeline'
+      LogGroupNames:
+        - !Sub '/aws/lambda/${ProjectPrefix}-load-order'
+        - !Sub '/aws/lambda/${ProjectPrefix}-register-order'
+        - !Sub '/aws/lambda/${ProjectPrefix}-check-customer'
+        - !Sub '/aws/lambda/${ProjectPrefix}-check-product'
+        - !Sub '/aws/lambda/${ProjectPrefix}-reserve-inventory'
+        - !Sub '/aws/lambda/${ProjectPrefix}-process-payment'
+        - !Sub '/aws/lambda/${ProjectPrefix}-commit-order'
+        - !Sub '/aws/lambda/${ProjectPrefix}-release-inventory'
+        - !Sub '/aws/lambda/${ProjectPrefix}-reject-order'
+        - !Sub '/aws/lambda/${ProjectPrefix}-send-notification'
+      QueryString: |
+        fields @timestamp, step, level, message, reason
+        | filter orderId = "ORD-1006"
+        | sort @timestamp asc
+
 Outputs:
   CustomersTableName:
     Value: !Ref CustomersTable
@@ -727,3 +835,5 @@ Outputs:
     Value: !Ref ReportingStateMachine
   ReportScheduleName:
     Value: !Ref ReportSchedule
+  DashboardName:
+    Value: !Ref MonitoringDashboard

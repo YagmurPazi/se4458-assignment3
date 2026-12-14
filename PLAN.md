@@ -551,6 +551,26 @@ se4458-assignment3/
 
 **Bitti:** Tüm senaryolar beklenen sonucu veriyor ve belgelendi.
 
+**Durum (2026-12-14): 🟡 Otomatik kısım tamam** (branch `faz-6-scenarios`); ekran görüntüleri kullanıcıyla yapılacak.
+- `scripts/run_scenarios.py [--scheduler]`: DB'yi resetler, her siparişi `incoming/`'a yükler (EventBridge yolu), sonucu
+  workflow durumu + DynamoDB (sipariş, ödeme, stok) üzerinden kontrol eder, `tests/test-results.md` yazar.
+  `scripts/change_price.py` (T10 için fiyat değiştirir).
+- Sonuç: **13/13 PASS** (`--scheduler` ile; T11 gerçek scheduler tick'i, 10:25–10:30 UTC penceresi,
+  rapor 12 / 6 / 6 / $2642 = DB ile birebir). Scheduler testten sonra DISABLED.
+  - T5: Map 3 iterasyon; T6: geçmişte 2 başarısız deneme, Payments.attempts = 3; T8: ödeme kaydı ve stok birebir aynı;
+    T9: stok = seed − CONFIRMED siparişlerdeki adetler, reserved 0; **T10 artık gerçek**: P100 $150 → $200 sonrası
+    ORD-1001 $395 (P100 $150 snapshot), ORD-1010 $200.
+  - T12 bu koşuda kaybeden sipariş CheckProduct'ta elendi (INSUFFICIENT_STOCK); Faz 4 koşusunda ReserveInventory'de
+    (OUT_OF_STOCK). İkisi de kabul edilir sonuç; README'de iki katman olarak anlatılacak.
+- CloudWatch: dashboard `se4458-order-processing` (order/reporting workflow çalışmaları, EventBridge rule + DLQ,
+  tüm Lambda hata/throttle, retlerin reason/failedStep tablosu, son sonuçlar ve WARN logları).
+  Kayıtlı Logs Insights sorguları: `se4458/rejections-by-failed-step`, `se4458/order-timeline` (orderId'yi değiştirerek
+  tek siparişin adım adım akışı). İkisi de gerçek loglarla denendi.
+- Hata matrisi (§9): testlerle doğrulananlar → bozuk JSON, doğrulama, bloklu müşteri, stok (kontrol + yarış), geçici/kalıcı
+  ödeme, bildirim, duplicate. Hata enjekte etmeden tetiklenemeyenler (transaction çakışması, commit sonrası beklenmeyen
+  hata → refund/release, Lambda throttle) README'de tasarım olarak anlatılacak.
+- Kalan (kullanıcıyla): konsolda iki workflow'un grafiğini kontrol (Faz 3 adım 2) ve `docs/screenshots/` ekran görüntüleri.
+
 ### Faz 7 — Dokümantasyon
 1. Mimari diyagram (draw.io, AWS ikonları) → `docs/architecture.png`.
 2. README bölümleri (§13).
