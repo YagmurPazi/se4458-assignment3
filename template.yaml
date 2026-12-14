@@ -8,8 +8,8 @@ Description: >
 # Faz 1: data layer (DynamoDB tables + S3 buckets)
 # Faz 2: shared layer + 14 Lambda functions (one responsibility each)
 # Faz 3: order processing state machine
-# The EventBridge rule, reporting workflow and scheduler are added in later
-# phases (see PLAN.md).
+# Faz 4: S3 -> EventBridge rule that starts the order workflow
+# Faz 5: reporting state machine + EventBridge Scheduler (DISABLED by default)
 # ---------------------------------------------------------------------------
 
 Parameters:
@@ -24,6 +24,29 @@ Parameters:
     Default: 30
     AllowedValues: [7, 14, 30, 60, 90]
     Description: CloudWatch Logs retention for every Lambda and state machine log group.
+
+  ReportScheduleState:
+    Type: String
+    Default: DISABLED
+    AllowedValues: [ENABLED, DISABLED]
+    Description: DISABLED by default so the schedule never runs (and costs) unattended.
+
+  ReportScheduleExpression:
+    Type: String
+    Default: 'cron(0/5 * * * ? *)'
+    Description: Demo - every 5 minutes on the clock. Production - cron(0 23 * * ? *) with a 1440 minute window.
+
+  ReportScheduleTimezone:
+    Type: String
+    Default: Europe/Istanbul
+    Description: Time zone the cron expression is evaluated in.
+
+  ReportWindowMinutes:
+    Type: Number
+    Default: 5
+    MinValue: 1
+    MaxValue: 1440
+    Description: Length of the reporting period; must match the schedule interval so windows neither gap nor overlap.
 
 Globals:
   Function:
@@ -594,6 +617,93 @@ Resources:
               ArnEquals:
                 aws:SourceArn: !GetAtt OrderUploadedRule.Arn
 
+  # ---------------------------------------------------------------------------
+  # Reporting (Faz 5) - EventBridge Scheduler -> reporting workflow -> S3
+  # ---------------------------------------------------------------------------
+  ReportingStateMachine:
+    Type: AWS::Serverless::StateMachine
+    Properties:
+      Name: !Sub '${ProjectPrefix}-reporting'
+      Type: STANDARD
+      DefinitionUri: statemachines/reporting.asl.json
+      DefinitionSubstitutions:
+        GenerateReportFunctionArn: !GetAtt GenerateReportFunction.Arn
+        ReportsBucketName: !Ref ReportsBucket
+      Logging:
+        Level: ALL
+        IncludeExecutionData: true
+        Destinations:
+          - CloudWatchLogsLogGroup:
+              LogGroupArn: !GetAtt ReportingWorkflowLogGroup.Arn
+      Policies:
+        - LambdaInvokePolicy:
+            FunctionName: !Ref GenerateReportFunction
+        - S3WritePolicy:                  # SaveReport (direct S3 SDK integration)
+            BucketName: !Ref ReportsBucket
+        - Statement:                      # required for Step Functions -> CloudWatch Logs delivery
+            - Effect: Allow
+              Action:
+                - logs:CreateLogDelivery
+                - logs:GetLogDelivery
+                - logs:UpdateLogDelivery
+                - logs:DeleteLogDelivery
+                - logs:ListLogDeliveries
+                - logs:PutResourcePolicy
+                - logs:DescribeResourcePolicies
+                - logs:DescribeLogGroups
+              Resource: '*'
+
+  ReportingWorkflowLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      LogGroupName: !Sub '/aws/vendedlogs/states/${ProjectPrefix}-reporting'
+      RetentionInDays: !Ref LogRetentionDays
+
+  ReportSchedule:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      Name: !Sub '${ProjectPrefix}-report-schedule'
+      Description: Starts the reporting workflow at regular intervals
+      State: !Ref ReportScheduleState
+      ScheduleExpression: !Ref ReportScheduleExpression
+      ScheduleExpressionTimezone: !Ref ReportScheduleTimezone
+      FlexibleTimeWindow:
+        Mode: 'OFF'                       # run exactly on time so windows line up
+      Target:
+        Arn: !Ref ReportingStateMachine
+        RoleArn: !GetAtt ReportScheduleRole.Arn
+        # <aws.scheduler.scheduled-time> is the planned (not actual) start time, so
+        # consecutive runs cover consecutive windows even if a run starts late.
+        Input: !Sub '{"scheduledTime": "<aws.scheduler.scheduled-time>", "windowMinutes": ${ReportWindowMinutes}}'
+        RetryPolicy:
+          MaximumEventAgeInSeconds: 3600
+          MaximumRetryAttempts: 5
+
+  ReportScheduleRole:
+    Type: AWS::IAM::Role
+    Properties:
+      Description: Lets EventBridge Scheduler start the reporting workflow
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: scheduler.amazonaws.com
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+      Policies:
+        - PolicyName: StartReportingWorkflow
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: states:StartExecution
+                Resource: !Ref ReportingStateMachine
+
 Outputs:
   CustomersTableName:
     Value: !Ref CustomersTable
@@ -613,3 +723,7 @@ Outputs:
     Value: !Ref OrderUploadedRule
   OrderTriggerDLQUrl:
     Value: !Ref OrderTriggerDLQ
+  ReportingStateMachineArn:
+    Value: !Ref ReportingStateMachine
+  ReportScheduleName:
+    Value: !Ref ReportSchedule
