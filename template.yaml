@@ -498,6 +498,102 @@ Resources:
       LogGroupName: !Sub '/aws/vendedlogs/states/${ProjectPrefix}-order-processing'
       RetentionInDays: !Ref LogRetentionDays
 
+  # ---------------------------------------------------------------------------
+  # Trigger (Faz 4) - S3 "Object Created" -> EventBridge rule -> order workflow
+  # ---------------------------------------------------------------------------
+  # Only incoming/*.json in the orders bucket starts a workflow. Nothing in the
+  # system writes to incoming/, and reports go to a different bucket, so the
+  # workflow can never trigger itself.
+  OrderUploadedRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub '${ProjectPrefix}-order-uploaded'
+      Description: Start the order workflow when a JSON order file lands in incoming/
+      EventBusName: default
+      State: ENABLED
+      EventPattern:
+        source:
+          - aws.s3
+        detail-type:
+          - Object Created
+        detail:
+          bucket:
+            name:
+              - !Ref OrdersBucket
+          object:
+            key:
+              - wildcard: 'incoming/*.json'
+      Targets:
+        - Id: OrderProcessingWorkflow
+          Arn: !Ref OrderProcessingStateMachine
+          RoleArn: !GetAtt OrderUploadedRuleRole.Arn
+          # Same input shape that scripts/run_workflow.py sends by hand.
+          # Placeholders are unquoted so EventBridge JSON-escapes the values.
+          InputTransformer:
+            InputPathsMap:
+              bucket: $.detail.bucket.name
+              key: $.detail.object.key
+              eventId: $.id
+              eventTime: $.time
+            InputTemplate: >-
+              {"source": {"bucket": <bucket>, "key": <key>, "eventId": <eventId>, "eventTime": <eventTime>}}
+          # If StartExecution keeps failing (throttling, permissions) EventBridge
+          # retries with backoff, then parks the event in the DLQ instead of dropping it.
+          RetryPolicy:
+            MaximumEventAgeInSeconds: 86400
+            MaximumRetryAttempts: 185
+          DeadLetterConfig:
+            Arn: !GetAtt OrderTriggerDLQ.Arn
+
+  OrderUploadedRuleRole:
+    Type: AWS::IAM::Role
+    Properties:
+      Description: Lets the order-uploaded EventBridge rule start the order workflow
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: events.amazonaws.com
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+      Policies:
+        - PolicyName: StartOrderWorkflow
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: states:StartExecution
+                Resource: !Ref OrderProcessingStateMachine
+
+  OrderTriggerDLQ:
+    Type: AWS::SQS::Queue
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      QueueName: !Sub '${ProjectPrefix}-eventbridge-dlq'
+      MessageRetentionPeriod: 1209600    # 14 days, the SQS maximum
+      SqsManagedSseEnabled: true
+
+  OrderTriggerDLQPolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues:
+        - !Ref OrderTriggerDLQ
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: events.amazonaws.com
+            Action: sqs:SendMessage
+            Resource: !GetAtt OrderTriggerDLQ.Arn
+            Condition:
+              ArnEquals:
+                aws:SourceArn: !GetAtt OrderUploadedRule.Arn
+
 Outputs:
   CustomersTableName:
     Value: !Ref CustomersTable
@@ -513,3 +609,7 @@ Outputs:
     Value: !Ref ReportsBucket
   OrderProcessingStateMachineArn:
     Value: !Ref OrderProcessingStateMachine
+  OrderUploadedRuleName:
+    Value: !Ref OrderUploadedRule
+  OrderTriggerDLQUrl:
+    Value: !Ref OrderTriggerDLQ
