@@ -53,6 +53,8 @@ S3, EventBridge, EventBridge Scheduler, SQS (dead-letter queue), CloudWatch Logs
 
 ![Architecture diagram](docs/architecture.svg)
 
+Drawn in Excalidraw; editable source: [`docs/architecture.excalidraw`](docs/architecture.excalidraw) (open it at excalidraw.com).
+
 | Component | Name | Role |
 |---|---|---|
 | S3 bucket | `se4458-orders-<account>` | Incoming order files (`incoming/`). EventBridge notifications enabled, public access blocked, SSE |
@@ -626,7 +628,7 @@ logging should drop to level `ERROR` without execution data.
 │   ├── orders/                    sample order files T1–T13
 │   ├── unit/                      pytest unit tests
 │   └── test-results.md            test inputs, expected and actual results
-├── docs/architecture.svg          architecture diagram
+├── docs/                         architecture diagram (.svg + Excalidraw source), demo video script
 └── PLAN.md                        project plan and phase log (in Turkish)
 ```
 
