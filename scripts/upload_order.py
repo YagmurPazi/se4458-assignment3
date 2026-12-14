@@ -1,4 +1,4 @@
-"""Upload order files to s3://<orders-bucket>/incoming/ and follow the executions they trigger (Faz 4).
+"""Upload order files to s3://<orders-bucket>/incoming/ and follow the executions they trigger.
 
 This is the real entry point of the system: the script only uploads; EventBridge
 starts the workflow. It then looks for the execution whose input points at the
@@ -21,12 +21,41 @@ from pathlib import Path
 
 from botocore.config import Config
 
-from aws_env import orders_bucket, session
-from run_workflow import failed_state, order_record, s3, state_machine_arn
+from aws_env import PREFIX, TABLES, account_id, orders_bucket, session
 
 # Polling several executions at once can hit Step Functions API throttling;
 # adaptive retries back off instead of crashing.
 sfn = session().client("stepfunctions", config=Config(retries={"mode": "adaptive", "max_attempts": 10}))
+s3 = session().client("s3")
+ddb = session().resource("dynamodb")
+
+
+def state_machine_arn() -> str:
+    return f"arn:aws:states:{session().region_name}:{account_id()}:stateMachine:{PREFIX}-order-processing"
+
+
+def failed_state(execution_arn: str) -> str | None:
+    """Name of the last state that was entered (for the summary line)."""
+    events = sfn.get_execution_history(executionArn=execution_arn, reverseOrder=True, maxResults=60)["events"]
+    for e in events:
+        details = e.get("stateEnteredEventDetails")
+        if details:
+            return details["name"]
+    return None
+
+
+def order_record(file: str) -> dict | None:
+    """The order's DynamoDB record (INVALID-<file name> when the file has no readable orderId)."""
+    try:
+        oid = json.loads(Path(file).read_text()).get("orderId")
+    except ValueError:
+        oid = f"INVALID-{Path(file).stem}"
+    item = ddb.Table(TABLES["orders"]).get_item(Key={"orderId": oid}, ConsistentRead=True).get("Item")
+    if not item:
+        return None
+    keys = ("orderId", "status", "rejectionReason", "failedStep", "totalAmount", "reservationStatus",
+            "notificationStatus")
+    return {k: (str(item[k]) if k in item else None) for k in keys}
 
 FIND_TIMEOUT = 30   # seconds to wait for EventBridge to start the execution
 

@@ -30,7 +30,7 @@
 
     "MarkEmptyReport": {
       "Type": "Pass",
-      "Comment": "An empty period still produces a report (all zeros) so a missing report always means a failure (assumption A13).",
+      "Comment": "An empty period still produces a report (all zeros) so a missing report always means a failure (assumption A14).",
       "Result": "No orders processed in this period",
       "ResultPath": "$.report.note",
       "Next": "SaveReport"

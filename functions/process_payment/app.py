@@ -1,4 +1,4 @@
-"""process-payment: simulated, idempotent payment (assumptions A9, A11, A15).
+"""process-payment: simulated, idempotent payment (assumptions A9, A11, A17).
 
 The Payments table is keyed by orderId, which is the idempotency key: an order can
 be charged at most once. If this Lambda runs again for an order that is already
@@ -27,7 +27,7 @@ from shared.money import to_money
 
 log = get_logger("ProcessPayment")
 
-PENDING, SUCCEEDED, DECLINED, REFUNDED = "PENDING", "SUCCEEDED", "DECLINED", "REFUNDED"
+PENDING, SUCCEEDED, DECLINED = "PENDING", "SUCCEEDED", "DECLINED"
 
 
 def decide_outcome(mode: str | None, retry_count: int) -> str:

@@ -15,7 +15,7 @@ Input : {"orderId", "pricing": {...}, "payment": {"paymentId", ...}}
 Output: {"status": "CONFIRMED", "processedAt": "...", "totalAmount": n, "idempotentReplay": bool}
 Raises: TransactionConflictError (-> retry), OrderStateError (-> refund + release + reject)
 """
-from shared import db
+from shared import db, rules
 from shared.clock import day, iso, utc_now
 from shared.errors import OrderStateError
 from shared.log import get_logger
@@ -55,7 +55,7 @@ def handler(event, context):
                 ":confirmed": db.CONFIRMED, ":committed": db.COMMITTED, ":items": snapshot,
                 ":subtotal": to_money(pricing["subtotal"]), ":discount": to_money(pricing["discount"]),
                 ":delivery": to_money(pricing["deliveryCharge"]), ":total": to_money(pricing["totalAmount"]),
-                ":currency": pricing.get("currency", "USD"), ":paymentId": payment["paymentId"],
+                ":currency": pricing.get("currency", rules.CURRENCY), ":paymentId": payment["paymentId"],
                 ":paid": "SUCCEEDED", ":now": now, ":day": day(now_dt),
                 ":processing": db.PROCESSING, ":reserved": db.RESERVED,
             },

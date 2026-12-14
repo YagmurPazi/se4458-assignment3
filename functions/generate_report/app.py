@@ -16,7 +16,7 @@ from datetime import timedelta
 
 from boto3.dynamodb.conditions import Key
 
-from shared import db
+from shared import db, rules
 from shared.clock import day, iso, parse_iso, utc_now
 from shared.jsonutil import to_jsonable
 from shared.log import get_logger
@@ -68,7 +68,7 @@ def summarise(orders: list[dict]) -> dict:
         "successfulOrders": len(confirmed),
         "rejectedOrders": len(rejected),
         "totalRevenue": revenue,
-        "currency": "USD",
+        "currency": rules.CURRENCY,
         "rejectionsByReason": dict(sorted(by_reason.items())),
     }
 

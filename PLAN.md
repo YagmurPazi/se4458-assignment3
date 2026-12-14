@@ -1,5 +1,11 @@
 # SE 4458 – Assignment 3: Serverless Order Processing — Uygulama Planı
 
+> **Note for readers / Okuyucu için not:** This is the internal working plan and phase log (in Turkish), kept to show
+> how the project was built. It is **not** the project documentation: where it differs from the code or the
+> [README](README.md) (e.g. assumption numbers A1–A15 here vs A1–A19 in the README, `cleanup.sh` → `scripts/cleanup.py`,
+> the removed `run_workflow.py`), the README and the code are authoritative.
+> Bu dosya iç çalışma planı ve faz kaydıdır; güncel ve geçerli belge README'dir.
+
 > Bu doküman projenin tek referansıdır. Her faz, adımları ve "bitti" kriteri ile tanımlıdır.
 > Kararlar değişirse önce bu dosya güncellenir, sonra kod.
 
