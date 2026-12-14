@@ -1,0 +1,613 @@
+# SE 4458 – Assignment 3: Serverless Order Processing with AWS Workflows
+
+An event-driven, serverless order processing system on AWS. Uploading an order file to S3 starts an
+AWS Step Functions workflow (through Amazon EventBridge). The workflow validates the order, checks the
+customer and the products, calculates the total, reserves stock, takes a simulated payment, confirms or
+rejects the order, updates inventory and notifies the customer. A second workflow, started by
+EventBridge Scheduler, writes a summary report of processed orders to S3.
+
+- **Demo video:** _link will be added here_ (YouTube unlisted / Google Drive – not stored in this repository)
+- **Region:** `eu-north-1` (Stockholm) · **Infrastructure as code:** AWS SAM ([`template.yaml`](template.yaml))
+- **Test results:** [`tests/test-results.md`](tests/test-results.md) – 13 / 13 scenarios passed on the deployed system
+
+## Contents
+
+1. [Application Overview](#1-application-overview)
+2. [System Architecture](#2-system-architecture)
+3. [Workflow Descriptions](#3-workflow-descriptions)
+4. [Database Design and Selection](#4-database-design-and-selection)
+5. [Business Assumptions and Design Decisions](#5-business-assumptions-and-design-decisions)
+6. [Error Handling and Monitoring](#6-error-handling-and-monitoring)
+7. [Deployment and Configuration Instructions](#7-deployment-and-configuration-instructions)
+8. [Test Scenarios and Results](#8-test-scenarios-and-results)
+9. [Architecture and Scalability Questions](#9-architecture-and-scalability-questions)
+10. [Cost Analysis](#10-cost-analysis)
+11. [Known Limitations](#11-known-limitations)
+12. [Repository Structure](#12-repository-structure)
+
+---
+
+## 1. Application Overview
+
+| Requirement | How it is met |
+|---|---|
+| Order submitted as a JSON file in S3 | `s3://se4458-orders-<account>/incoming/<file>.json` |
+| Workflow starts automatically | S3 → EventBridge rule `se4458-order-uploaded` → Step Functions `se4458-order-processing` |
+| Validate order, check customer and products | `validate-order`, then a **Parallel** state: `check-customer` ‖ **Map** over items → `check-product` |
+| Total with discount and delivery charge | `calculate-total`: 10 % discount when subtotal > $500, +$15 for EXPRESS |
+| Payment (simulated), retry temporary failures | `process-payment` + Retry on `TransientPaymentError` |
+| Confirm or reject, update inventory | `commit-order` (one DynamoDB transaction) or `reject-order` |
+| Customer notification (simulated) | `send-notification` (structured CloudWatch log + status on the order) |
+| No duplicate payment / stock deduction | `register-order` idempotency gate on `orderId` + idempotent payment and stock steps |
+| Historical amounts unchanged after price change | Unit prices are copied into the order (price snapshot) |
+| Scheduled summary report in S3 | EventBridge Scheduler → Step Functions `se4458-reporting` → `s3://se4458-reports-<account>/reports/…` |
+| Persistent data | Amazon DynamoDB (Customers, Products, Orders, Payments) |
+
+**Technology:** Python 3.13 on arm64 Lambda (14 functions + a shared layer), Step Functions **Standard**
+workflows written in Amazon States Language (JSONPath, JSONata in three states), DynamoDB on-demand,
+S3, EventBridge, EventBridge Scheduler, SQS (dead-letter queue), CloudWatch Logs / Dashboard.
+
+---
+
+## 2. System Architecture
+
+![Architecture diagram](docs/architecture.svg)
+
+| Component | Name | Role |
+|---|---|---|
+| S3 bucket | `se4458-orders-<account>` | Incoming order files (`incoming/`). EventBridge notifications enabled, public access blocked, SSE |
+| EventBridge rule | `se4458-order-uploaded` | Matches `Object Created` for this bucket and keys `incoming/*.json`; InputTransformer builds the workflow input; retry policy + DLQ |
+| SQS queue | `se4458-eventbridge-dlq` | Events whose workflow could not be started after 24 h of retries |
+| State machine | `se4458-order-processing` (Standard) | Orchestrates the order (Section 3.1) |
+| Lambda functions | `se4458-<name>` × 13 | One business responsibility each (table below) |
+| EventBridge Scheduler | `se4458-report-schedule` | `cron(0/5 * * * ? *)`, Europe/Istanbul, **DISABLED by default** |
+| State machine | `se4458-reporting` (Standard) | Builds the report and stores it in S3 (Section 3.2) |
+| Lambda function | `se4458-generate-report` | Reads finalised orders of the period from DynamoDB |
+| S3 bucket | `se4458-reports-<account>` | Reports, `reports/YYYY/MM/DD/report-<time>.json` |
+| DynamoDB | `se4458-Customers`, `-Products`, `-Orders` (+GSI), `-Payments` | Persistent data (Section 4) |
+| CloudWatch | log groups (30 days), dashboard `se4458-order-processing`, 2 saved Logs Insights queries | Monitoring (Section 6) |
+
+**Lambda functions and their responsibilities**
+
+| Function | Responsibility | Reads / writes |
+|---|---|---|
+| `load-order` | Read and parse the uploaded file; reject unreadable files | S3 (read) |
+| `validate-order` | Structural validation (assumption A1); pure function | – |
+| `register-order` | Idempotency gate: create the order as `PROCESSING` or report a duplicate | Orders |
+| `check-customer` | Customer exists and is `ACTIVE` | Customers (read) |
+| `check-product` | Price and availability of **one** item (Map iterator) | Products (read) |
+| `calculate-total` | Subtotal, discount, delivery charge, total; pure function | – |
+| `reserve-inventory` | Hold stock for all items in one transaction | Orders, Products |
+| `process-payment` | Simulated, idempotent payment | Payments |
+| `commit-order` | Confirm the order and deduct stock in one transaction | Orders, Products |
+| `release-inventory` | Give reserved stock back (compensation) | Orders, Products |
+| `refund-payment` | Refund a taken payment (compensation) | Payments |
+| `reject-order` | Persist `REJECTED` with reason and failed step | Orders |
+| `send-notification` | Simulated customer notification | Orders |
+| `generate-report` | Summary of orders finalised in the reporting window | Orders GSI (read) |
+
+Every function has only the IAM permissions it needs (SAM policy templates per function), its own log group
+with 30-day retention, and JSON structured logs. Shared code (error types, DynamoDB helpers, money, time
+and business-rule constants) is in a Lambda layer: [`functions/shared/python/shared/`](functions/shared/python/shared/).
+
+---
+
+## 3. Workflow Descriptions
+
+### 3.1 Order processing workflow – [`statemachines/order-processing.asl.json`](statemachines/order-processing.asl.json)
+
+Input (built by the EventBridge InputTransformer):
+`{"source": {"bucket": "...", "key": "incoming/T1_valid.json", "eventId": "...", "eventTime": "..."}}`
+
+```
+Initialize (Pass)
+LoadOrder ──────── Catch InvalidOrderFileError ─► SetInvalidFile ───────────────────────┐
+ValidateOrder                                                                           │
+◇ IsOrderValid ─── false ─► SetInvalidOrder ────────────────────────────────────────────┤
+RegisterOrder                                                                           │
+◇ IsDuplicate ──── true ──► DuplicateIgnored (Succeed)                                  │
+RunChecks (Parallel)                                                                    │
+  ├─ CheckCustomer                                                                      │
+  └─ CheckItems (Map, one iteration per item, MaxConcurrency 10) → CheckProduct         │
+◇ CanFulfill ───── customer not eligible ─► SetCustomerRejected ───────────────────────┤
+               └── any item unavailable ──► SetItemsUnavailable ───────────────────────┤
+CalculateTotal                                                                          │
+ReserveInventory ─ Catch OutOfStockError ─► SetOutOfStock ──────────────────────────────┤
+ProcessPayment   [Retry TransientPaymentError: 2 s, ×3, backoff 2, jitter]              │
+  └─ Catch declined / retries exhausted ─► ReleaseAfterPaymentFailure ─► SetPaymentFailed┤
+CommitOrder ────── Catch ALL ─► RefundAfterError ─► ReleaseAfterError ─► SetSystemError ┤
+SendConfirmation [Retry NotificationError ×2]                                           │
+  └─ Catch ─► MarkNotificationFailed (direct DynamoDB updateItem)                       │
+OrderConfirmed (Succeed)                                                                ▼
+                       RejectOrder ─► SendRejectionNotice ─► OrderRejected (Fail)
+CompensationFailed (Fail)  – refund or release failed after retries (manual action)
+PersistenceFailed (Fail)   – the rejection could not be written after retries
+```
+
+| Required element | Where |
+|---|---|
+| Task states invoking Lambda | 15 Lambda task states calling 13 functions (plus one direct DynamoDB task, `MarkNotificationFailed`) |
+| Choice | `IsOrderValid`, `IsDuplicate`, `CanFulfill` |
+| Parallel | `RunChecks` – customer check and product checks do not depend on each other |
+| Map | `CheckItems` – one `CheckProduct` per order item |
+| Retry | Every Lambda task retries `Lambda.*` service errors (2 s, ×3, backoff 2, full jitter). Business retries: `TransientPaymentError` (payment), `TransactionConflictError` (reserve / commit / release), `NotificationError` (notification) |
+| Catch | Every task; routes to a rejection, a compensation or a notification-failure path |
+| Termination states | `OrderConfirmed` and `DuplicateIgnored` (Succeed), `OrderRejected`, `CompensationFailed`, `PersistenceFailed` (Fail) |
+
+**Data passed between states.** Every step writes its result to its own field with `ResultPath`, so the
+whole history of the order stays in the state and later steps can use earlier results:
+`$.source`, `$.order`, `$.validation`, `$.registration`, `$.checks {customer, items[]}`, `$.pricing`,
+`$.reservation`, `$.payment`, `$.commit`, `$.error`, `$.rejection {reason, failedStep, details}`.
+`Initialize` creates these fields up front so a reference to a step that did not run never fails.
+All rejection paths set `$.rejection` and meet in one `RejectOrder` task; `OrderRejected` takes its error
+code and cause from it (`ErrorPath`, `CausePath`), so the console shows *why* and *where* an order failed.
+
+`CanFulfill`, `SetItemsUnavailable` and `SetPaymentFailed` use JSONata: "is any Map result unavailable?"
+cannot be expressed with a JSONPath Choice rule. The rest of the workflow uses JSONPath.
+
+### 3.2 Reporting workflow – [`statemachines/reporting.asl.json`](statemachines/reporting.asl.json)
+
+Input from EventBridge Scheduler: `{"scheduledTime": "<aws.scheduler.scheduled-time>", "windowMinutes": 5}`
+
+```
+GenerateReport (Lambda: query ProcessedDateIndex for [scheduledTime − windowMinutes, scheduledTime))
+◇ HasOrders ── orderCount = 0 ─► MarkEmptyReport (Pass: note = "No orders processed in this period")
+SaveReport   (direct S3 SDK integration putObject – no Lambda needed)
+ReportGenerated (Succeed)                 Catch ALL ─► ReportFailed (Fail)
+```
+
+Example report (T11, generated by the scheduler):
+
+```json
+{
+  "reportId": "RPT-20261214T103000Z-cd289a",
+  "generatedAt": "2026-12-14T10:30:29.583Z",
+  "periodStart": "2026-12-14T10:25:00.000Z",
+  "periodEnd": "2026-12-14T10:30:00.000Z",
+  "windowMinutes": 5,
+  "totalProcessedOrders": 12,
+  "successfulOrders": 6,
+  "rejectedOrders": 6,
+  "totalRevenue": 2642,
+  "currency": "USD",
+  "rejectionsByReason": {"CUSTOMER_BLOCKED": 1, "INSUFFICIENT_STOCK": 2, "INVALID_FORMAT": 1, "INVALID_ORDER": 1, "PAYMENT_DECLINED": 1},
+  "note": null
+}
+```
+
+### 3.3 Why Standard workflows
+
+Both workflows are **Standard**. The short answer: the order workflow takes a payment, so it needs
+exactly-once execution, and the assignment asks to show and explain each execution, which the Standard
+execution history does out of the box. The full comparison with Express, including cost, is in
+[Q1](#q1-workflow-selection--standard-or-express) and [Section 10](#10-cost-analysis).
+
+---
+
+## 4. Database Design and Selection
+
+**Amazon DynamoDB, on-demand capacity.** Full data model: [`db/data-model.md`](db/data-model.md).
+
+| Table | Key | Content |
+|---|---|---|
+| `se4458-Customers` | `customerId` | name, email, `status` (`ACTIVE` / `BLOCKED`) |
+| `se4458-Products` | `productId` | name, `unitPrice`, `onHandQuantity`, `availableQuantity`, `reservedQuantity` |
+| `se4458-Orders` | `orderId` | customer, status, **items with unit price at purchase**, totals, `processedAt`, reason and failed step, reservation / payment / notification status, source file and execution ARN |
+| `se4458-Payments` | `orderId` | one payment per order: status, amount, attempts, paymentId |
+
+- **Order items** are a list inside the order (always read and written with the order). Each item keeps
+  `unitPrice` and `lineTotal` as they were at purchase time.
+- **GSI `ProcessedDateIndex`** (`processedDate` + `processedAt`) is *sparse*: only finalised orders have
+  `processedDate`, so the report queries exactly the orders that were confirmed or rejected in its window,
+  without a table scan.
+- **Stock model.** `availableQuantity` (sellable) is kept next to `onHandQuantity` (physical) and
+  `reservedQuantity`, because DynamoDB conditions cannot calculate `onHand − reserved`. Reserve, release and
+  commit are each one conditional transaction (see the data model).
+- **Idempotency.** `Orders.orderId` and `Payments.orderId` are natural idempotency keys; `reservationStatus`
+  (`RESERVED → COMMITTED | RELEASED`) makes every stock step safe to repeat.
+
+Why DynamoDB rather than RDS: see [Q2](#q2-database-selection--rds-or-dynamodb).
+
+---
+
+## 5. Business Assumptions and Design Decisions
+
+Each row follows the format required by the assignment: scenario → decision → reason → implementation → limitations.
+
+| ID | Scenario / ambiguity | Decision | Reason | How it is implemented | Limitations / consequences |
+|---|---|---|---|---|---|
+| A1 | What is a valid order? | `orderId` matches `ORD-<1–10 digits>`; `customerId` present; 1–20 items; each `quantity` an integer 1–100; no duplicate `productId`; `paymentMethod` ∈ {CREDIT_CARD, DEBIT_CARD, BANK_TRANSFER}; `deliveryType` ∈ {STANDARD, EXPRESS} | Reject what can be decided from the file alone before touching the database; limits keep the state payload (256 KB) and DynamoDB transactions (100 items) safe | `validate-order` (`shared/rules.py`), Choice `IsOrderValid` → `INVALID_ORDER` | Existence of customer / products is checked later against the database (A3) |
+| A2 | The file is not JSON, is empty or has no usable `orderId` | Reject as `INVALID_FORMAT`, stored under `INVALID-<file name>` | The result must still be persisted and traceable to the file | `load-order` raises `InvalidOrderFileError` → Catch → `reject-order` (`resolve_order_id`) | Two broken files with the same name share one record (the first one wins) |
+| A3 | Unknown customer or product | Reject: `CUSTOMER_NOT_FOUND` / `PRODUCT_NOT_FOUND` | Eligibility, price and stock must come from the database | `check-customer`, `check-product`, Choice `CanFulfill` | – |
+| A4 | When does the 10 % discount apply? | When the **subtotal of the items is strictly greater than $500**; exactly $500 gets no discount | The requirement says "above $500" | `calculate-total`: `discount = 10 % × subtotal if subtotal > 500` | – |
+| A5 | How is the express charge applied? | +$15 for `EXPRESS`, added **after** the discount and not discounted; `STANDARD` is free | Delivery is a service fee, not a product price | `DELIVERY_CHARGES` in `shared/rules.py`. T1: 380 + 15 = **$395**; T5: 1580 − 158 + 15 = **$1437** | The $500 threshold does not include the delivery charge |
+| A6 | Which price is charged, and what if it changes later? | The price read from the database during the product check is copied into the order and never recalculated | Completed order amounts must not change (T10) | `check-product` → `calculate-total` → `commit-order` stores `items[].unitPrice`, `lineTotal`, totals | A price change between the check and the payment (seconds) is not applied to that order |
+| A7 | When is inventory updated? | **Reservation model**: reserve before payment, deduct physical stock only when the order is confirmed, release on failure | No customer is charged for stock that is gone; failed payments need no refund; physical stock changes only for successful orders | `reserve-inventory` (available − q, reserved + q) → `process-payment` → `commit-order` (reserved − q, onHand − q) or `release-inventory` | Stock is held for the few seconds the payment takes |
+| A8 | Two executions want the last unit at the same time | The first transaction to reach DynamoDB wins; the other is rejected **before payment** | DynamoDB conditional transactions are atomic | Condition `availableQuantity >= q` in one `TransactWriteItems` for all items. The loser is rejected as `INSUFFICIENT_STOCK` (at the check) or `OUT_OF_STOCK` (at the reservation) – T12 showed both | Arrival order is not strictly first-come-first-served (no global queue) |
+| A9 | Temporary vs permanent payment failures | Separate error types: `TransientPaymentError` (e.g. gateway timeout) is retried; `PaymentDeclinedError` (e.g. card declined) is not | Retrying a declined card does not help; retrying a timeout usually does | Retry 2 s, ×3, backoff 2, jitter. Retries exhausted → `PAYMENT_UNAVAILABLE`; declined → `PAYMENT_DECLINED`; both release the reservation | In production the split would come from the provider's response codes |
+| A10 | Payment succeeded but a later step fails | Confirmation and stock deduction are one transaction, so they cannot diverge. An unexpected error after payment is compensated: refund → release → reject (`SYSTEM_ERROR`) | Saga pattern: undo completed steps instead of leaving a paid but unconfirmed order | Catch on `CommitOrder` → `RefundAfterError` → `ReleaseAfterError` → `SetSystemError`; both compensation Lambdas are idempotent | If a compensation itself fails after retries the execution ends in `CompensationFailed` and needs manual action |
+| A11 | How are duplicate submissions identified? | By `orderId`, permanently unique. Any later file with the same `orderId` – even if the first was rejected – is a duplicate and is ignored | One order = one payment and one stock deduction, also when S3/EventBridge deliver an event twice | `register-order`: `PutItem` with `attribute_not_exists(orderId)` → Choice `IsDuplicate` → `DuplicateIgnored` (Succeed). Payment and stock steps are additionally idempotent | A customer must use a new `orderId` to resubmit a corrected order |
+| A12 | Customer notification fails | Retry twice, then keep the order `CONFIRMED` and mark `notificationStatus = FAILED`. A failed rejection notice is ignored | Notification comes after payment and the workflow never goes back, so it can never repeat the payment | `SendConfirmation` Retry → Catch → `MarkNotificationFailed` (direct DynamoDB update) → `OrderConfirmed` | No automatic re-send; the status shows which customers were not notified |
+| A13 | Reporting period | Demo: every 5 minutes, window `[scheduledTime − 5 min, scheduledTime)`. Production: daily at 23:00 Europe/Istanbul with a 1440-minute window (template parameters) | The scheduler's *planned* time is used, so consecutive windows never overlap or leave gaps even if a run starts late | Scheduler input `<aws.scheduler.scheduled-time>`; `generate-report` queries the GSI per day in the window. Times are stored in UTC | An order finalised exactly at a window boundary belongs to the next window (half-open interval) |
+| A14 | No orders in the period | A report is still written with all counts 0 and a note | A missing report then always means a failure | Choice `HasOrders` → `MarkEmptyReport` | – |
+| A15 | What counts in the report? | Processed = `CONFIRMED` + `REJECTED`; revenue = sum of `totalAmount` of confirmed orders (delivery charges included). Duplicates and orders still `PROCESSING` are not counted | Only final results are meaningful | Sparse GSI: only final orders have `processedDate` | – |
+| A16 | Customer eligibility | Only `status = ACTIVE` is eligible; `BLOCKED` → `CUSTOMER_BLOCKED`; any other value → `CUSTOMER_NOT_ELIGIBLE` | Simple, explicit rule | `check-customer` | – |
+| A17 | How are payment and notification failures produced for testing? | An optional `simulation` field in the order file (`payment`: `TRANSIENT_FAILURE` / `PERMANENT_FAILURE`, `notification`: `FAILURE`) | The assignment allows simulation; tests must be repeatable | `process-payment` fails while `$$.State.RetryCount < 2` (passed in by the workflow) → succeeds on the 3rd attempt | A test hook in the order format; a real system would not accept it from customers |
+| A18 | How is a rejected order represented in Step Functions? | Rejections end in the `OrderRejected` **Fail** state (with reason as error code); duplicates end in **Succeed** | A rejected order is visibly red in the console with the failed step; a duplicate is expected behaviour, not an error | `ErrorPath $.rejection.reason`, `CausePath` with order, step and details | Step Functions' `ExecutionsFailed` metric mixes business rejections and technical errors; the dashboard separates them by reason |
+| A19 | Money, currency and time | USD, 2 decimals, `ROUND_HALF_UP`, Python `Decimal`; timestamps ISO-8601 UTC | Avoid floating-point errors; comparable timestamps | `shared/money.py`, `shared/clock.py` | Single currency |
+
+---
+
+## 6. Error Handling and Monitoring
+
+| Failure | Where | Mechanism | Result | Shown by |
+|---|---|---|---|---|
+| File is not JSON / empty | LoadOrder | Catch `InvalidOrderFileError` | `REJECTED` / `INVALID_FORMAT`, Fail | T2 |
+| Invalid fields | IsOrderValid | Choice | `REJECTED` / `INVALID_ORDER`, Fail | T2 |
+| Blocked / unknown customer | CanFulfill | Choice | `CUSTOMER_BLOCKED` / `CUSTOMER_NOT_FOUND`, Fail | T4 |
+| Not enough stock (check) | CanFulfill | Choice | `INSUFFICIENT_STOCK`, Fail | T3, T12 |
+| Lost the race for the last unit | ReserveInventory | Catch `OutOfStockError` | `OUT_OF_STOCK`, Fail, nothing paid | T12 |
+| DynamoDB transaction conflict / throttling | Reserve, Commit, Release | Retry `TransactionConflictError` (1 s, ×5) | Recovers transparently | design |
+| Temporary payment failure | ProcessPayment | Retry `TransientPaymentError` (×3) | Recovers → `CONFIRMED` | T6 |
+| Payment declined / retries exhausted | ProcessPayment | Catch → ReleaseInventory | `PAYMENT_DECLINED` / `PAYMENT_UNAVAILABLE`, stock released | T7 |
+| Unexpected error after payment | CommitOrder (and others) | Catch → Refund → Release | `SYSTEM_ERROR`, payment refunded | design |
+| Notification failure | SendConfirmation | Retry → Catch → MarkNotificationFailed | `CONFIRMED`, `notificationStatus = FAILED`, Succeed | T13 |
+| Duplicate submission | IsDuplicate | Choice | `DuplicateIgnored`, Succeed | T8 |
+| Lambda throttling / service errors | every Lambda task | Common Retry with full jitter | Recovers transparently | design |
+| Workflow could not be started | EventBridge target | Retry policy (24 h, 185 attempts) → SQS DLQ | Event kept for 14 days | design |
+
+**How to find which operation failed and how it was handled**
+
+1. **Step Functions console** → `se4458-order-processing` → the red execution. The graph shows the path; the
+   error of the execution is the rejection reason (e.g. `PAYMENT_DECLINED`) and the cause names the step:
+   `Order ORD-1007 rejected at ProcessPayment: …`. Retries are visible as repeated task events in the history (T6).
+2. **DynamoDB** – the order record itself stores `status`, `rejectionReason`, `failedStep`, `rejectionDetails`,
+   `reservationStatus`, `notificationStatus` and the `executionArn`.
+3. **CloudWatch dashboard `se4458-order-processing`** – executions started / succeeded / failed for both
+   workflows, EventBridge rule invocations and DLQ depth, Lambda errors and throttles, a table of rejected
+   orders by reason and failed step, and the latest outcomes and warnings.
+4. **Logs Insights** saved queries: `se4458/rejections-by-failed-step` and `se4458/order-timeline`
+   (every step of one order, e.g. the two failed and one successful payment attempt of ORD-1006).
+   Lambda logs are JSON with `orderId`, `step`, `reason` and `failedStep` fields; both state machines log
+   at level `ALL` to `/aws/vendedlogs/states/…`.
+
+---
+
+## 7. Deployment and Configuration Instructions
+
+### Prerequisites
+
+- AWS account and the AWS CLI v2, signed in (this project used `aws login --profile se4458`; no access keys are stored anywhere)
+- AWS SAM CLI, Python 3.13
+- The scripts use the profile `se4458` and region `eu-north-1` by default
+  (override with `AWS_PROFILE`, `AWS_REGION`, `SE4458_PREFIX`; see [`scripts/aws_env.py`](scripts/aws_env.py)).
+  To deploy elsewhere, change `profile` / `region` in [`samconfig.toml`](samconfig.toml).
+
+### Deploy
+
+```bash
+python3.13 -m venv .venv && .venv/bin/pip install -r requirements-dev.txt
+sam build
+sam deploy                      # stack se4458-order-processing, settings from samconfig.toml
+.venv/bin/python scripts/seed_db.py
+```
+
+### Template parameters
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `ProjectPrefix` | `se4458` | Prefix of every resource name |
+| `LogRetentionDays` | `30` | Retention of all log groups |
+| `ReportScheduleState` | `DISABLED` | Scheduler state after deploy (cost safety) |
+| `ReportScheduleExpression` | `cron(0/5 * * * ? *)` | Demo: every 5 minutes. Production: `cron(0 23 * * ? *)` |
+| `ReportScheduleTimezone` | `Europe/Istanbul` | Time zone of the cron expression |
+| `ReportWindowMinutes` | `5` | Report period; must equal the schedule interval (production: `1440`) |
+
+The EventBridge rule and the scheduler are defined in the template; their deployed configuration is
+exported to [`config/eventbridge-rule.json`](config/eventbridge-rule.json) and [`config/scheduler.json`](config/scheduler.json).
+
+### Use
+
+```bash
+.venv/bin/python scripts/upload_order.py tests/orders/T1_valid.json   # upload to incoming/ and follow the execution
+.venv/bin/python scripts/scheduler.py on                               # enable the 5-minute report schedule
+.venv/bin/python scripts/scheduler.py status                           # state and last reporting executions
+.venv/bin/python scripts/scheduler.py run                              # run the reporting workflow now and print the report
+.venv/bin/python scripts/scheduler.py off                              # disable the schedule again
+.venv/bin/python scripts/run_scenarios.py --scheduler                  # all test scenarios -> tests/test-results.md
+.venv/bin/python scripts/reset_db.py                                   # back to the seed data
+.venv/bin/python -m pytest tests/unit                                  # unit tests (validation, pricing, simulation, report)
+```
+
+Without the script, any upload works: `aws s3 cp order.json s3://se4458-orders-<account>/incoming/order.json`.
+
+### Remove everything
+
+```bash
+.venv/bin/python scripts/scheduler.py off
+aws s3 rm s3://se4458-orders-<account> --recursive
+aws s3 rm s3://se4458-reports-<account> --recursive
+sam delete --stack-name se4458-order-processing
+```
+
+---
+
+## 8. Test Scenarios and Results
+
+All scenarios were run on the deployed system by [`scripts/run_scenarios.py`](scripts/run_scenarios.py):
+each order file is **uploaded to `incoming/`** (EventBridge starts the workflow), and the outcome is
+checked in DynamoDB (order, payment, stock), not only by the execution status.
+Inputs: [`tests/orders/`](tests/orders/) · seed data: [`db/seed/`](db/seed/) ·
+full table with execution IDs: [`tests/test-results.md`](tests/test-results.md).
+
+| # | Scenario | Input | Expected | Actual | Result |
+|---|---|---|---|---|---|
+| T1 | Valid order | `T1_valid.json` (P100×2, P200×1, EXPRESS) | Confirmed, $395 | CONFIRMED, $395 | ✅ |
+| T2 | Invalid order | `T2_invalid_quantity.json` (quantity −1), `T2b_not_json.json` | Rejected | INVALID_ORDER @ValidateOrder; INVALID_FORMAT @LoadOrder | ✅ |
+| T3 | Insufficient availability | `T3_insufficient_stock.json` (P300×5, stock 1) | Rejected, stock unchanged | INSUFFICIENT_STOCK @CheckProduct, stock unchanged | ✅ |
+| T4 | Blocked customer | `T4_blocked_customer.json` (CUST-102) | Rejected | CUSTOMER_BLOCKED @CheckCustomer | ✅ |
+| T5 | Multiple products | `T5_multiple_products.json` (3 products, EXPRESS) | All items processed, $1437 | CONFIRMED, $1437, Map ran 3 iterations | ✅ |
+| T6 | Temporary payment failure | `T6_payment_temporary_failure.json` | Retry and recovery | 2 failed attempts, confirmed on the 3rd; 1 payment record | ✅ |
+| T7 | Permanent payment failure | `T7_payment_permanent_failure.json` | Handled | PAYMENT_DECLINED, reservation released, stock unchanged | ✅ |
+| T8 | Duplicate submission | `T8_duplicate_of_T1.json` (T1 content, new file) | No second payment / deduction | DuplicateIgnored; payment and stock unchanged | ✅ |
+| T9 | Inventory after success | (after T1, T5, T6) | Inventory updated correctly | onHand = available = seed − sold, reserved 0 | ✅ |
+| T10 | Price change after completion | P100 $150 → $200, then `T10_after_price_change.json` | Old amount unchanged | ORD-1001 still $395 (P100 at $150); ORD-1010 $200 | ✅ |
+| T11 | Scheduled workflow | scheduler enabled | Report generated automatically | Scheduler run at 10:30 UTC; report 12 / 6 / 6 / $2642 = database | ✅ |
+| T12 | Extra: last unit, two orders at once | `T12a/b_last_unit.json` uploaded in parallel | One confirmed, one rejected | ORD-1201 confirmed, ORD-1202 rejected; P300 0/0/0 | ✅ |
+| T13 | Extra: notification failure | `T13_notification_failure.json` | Confirmed, payment once | CONFIRMED, notification FAILED, 1 payment attempt | ✅ |
+
+Unit tests (`tests/unit`, 37 tests): validation rules, pricing (discount boundary at $500, express), payment
+simulation, report window and summary.
+
+---
+
+## 9. Architecture and Scalability Questions
+
+### Q1. Workflow selection – Standard or Express?
+
+**Standard, for both workflows.**
+
+- **Reliability / semantics.** Standard runs each execution *exactly once*. The order workflow has a side
+  effect that must not happen twice (payment). Express runs at-least-once (asynchronous) or at-most-once
+  (synchronous). Our steps are idempotent, so Express would still be safe, but Standard gives this guarantee
+  without relying on it.
+- **Duration.** An order normally takes 3–10 seconds, but the payment retries alone wait up to ~14 s
+  (2 + 4 + 8 s with jitter) and a real payment provider could be slower. Standard allows up to one year,
+  Express five minutes.
+- **Visibility.** Standard keeps a full, visual execution history for 90 days: the graph, every retry and
+  the failed step. That is exactly what the monitoring requirement (5.6) asks to demonstrate. Express
+  history exists only in CloudWatch Logs.
+- **Volume and cost.** Standard is billed per state transition ($0.025 per 1,000). We measured
+  **~18–22 transitions per successful order** (6–20 for rejected, 7 for a duplicate). At the normal volume
+  of "thousands of orders per day" this is about $0.50 per 1,000 orders. At the 100,000 orders/hour peak
+  it becomes **~$50/hour**, while Express would cost **~$0.60/hour** (Section 10). So Express is the better
+  choice for cost at very high volume.
+- **What we would do in production:** keep a Standard parent for the part with side effects (reserve, pay,
+  commit, compensation) and move the read-only, high-volume part (load, validate, checks, pricing) into an
+  Express child workflow. That keeps exactly-once payment and history where it matters and removes most
+  transitions from the bill.
+
+### Q2. Database selection – RDS or DynamoDB?
+
+**DynamoDB (on-demand).**
+
+- **Concurrent Lambda invocations.** Lambda scales to hundreds of concurrent instances (our quota: 400).
+  RDS uses connections; hundreds of short-lived Lambdas would exhaust them without RDS Proxy. DynamoDB is
+  an HTTPS API with no connections, and on-demand mode scales throughput automatically.
+- **Our access patterns are key-value.** Every read and write uses a primary key (`customerId`,
+  `productId`, `orderId`); the only range query (orders of a period) is served by the sparse GSI.
+  No joins are needed.
+- **Consistency without locks.** Conditional writes and `TransactWriteItems` provide what an RDBMS would
+  do with row locks: reserve stock only if `availableQuantity >= q`, confirm the order *and* deduct stock
+  atomically, create an order only if the `orderId` does not exist.
+- **Growth.** As concurrency increases, DynamoDB spreads items across partitions. The limit is a single
+  hot item: one partition handles up to 1,000 write units per second, and concurrent transactions on the
+  same product conflict (`TransactionConflict`). Our reserve/commit Lambdas turn that into
+  `TransactionConflictError`, which the workflow retries with backoff and jitter. For a flash sale on one
+  product, stock could be split across several items (sharded counters).
+- **Costs and operations.** Pay per request, no server, no idle cost – it suits bursts ("100,000 orders
+  per hour during campaigns") and a student budget.
+
+### Q3. Parallel processing – what runs in parallel and what must be sequential?
+
+| Operation | Depends on | Execution |
+|---|---|---|
+| Load file | the S3 event | first |
+| Validate | the loaded order | sequential |
+| Register (idempotency gate) | a valid `orderId` | sequential – must run before anything with side effects |
+| **Customer check ‖ product checks** | only the order | **Parallel state** – independent reads |
+| **Product check per item** | one item | **Map state** – items are independent (MaxConcurrency 10) |
+| Calculate total | prices from all product checks | sequential (needs the Map result) |
+| Reserve stock | the priced items | sequential |
+| Payment | the total, and the stock being reserved | sequential – never charge for stock we cannot deliver |
+| Commit (confirm + deduct stock) | a successful payment | sequential |
+| Notification | the final result | sequential, last – a failure here cannot affect payment |
+
+The rule: reads that do not depend on each other run in parallel; every step with a side effect runs in a
+strict order because each one is the precondition of the next (no payment without reservation, no
+confirmation without payment).
+
+### Q4. Scalability – 100,000 order files within one hour
+
+100,000 orders/hour is about **28 orders per second** on average; uploads may also arrive in bursts.
+With our measured numbers (≈ 20 state transitions and ≈ 11 Lambda invocations per order), the
+account's current quotas in `eu-north-1` (read from Service Quotas) are the first bottlenecks:
+
+| Resource | Load at 28 orders/s | Quota | Effect |
+|---|---|---|---|
+| Step Functions `StartExecution` | 28/s | bucket 800, refill **150/s** | OK on average; a burst of thousands of uploads is throttled. EventBridge retries (our retry policy), then sends to the DLQ |
+| Step Functions state transitions (Standard) | ≈ 560/s | bucket 800, refill **800/s** | ~70 % of the limit; retries and bursts push it over → executions slow down |
+| Lambda concurrency | ≈ 30–90 concurrent (11 × ~0.1–0.3 s × 28/s) | **400** | OK; bursts hit 400 → `TooManyRequestsException` → our Retry with jitter |
+| DynamoDB | ≈ 600 writes/s in total | on-demand | OK overall; a single popular product is a hot key (Q2) and creates transaction conflicts |
+| Payment provider | 28 calls/s | external | Real providers have rate limits; retries add load |
+
+**What would happen:** most orders are processed, but bursts are throttled at `StartExecution` and state
+transitions, delays grow, and in the worst case events end up in the DLQ after 24 hours of retries.
+Nothing is lost or processed twice (DLQ + idempotency), but nothing controls the rate either.
+
+**How Amazon SQS improves this:** put a queue between S3 and the workflow
+(S3 → EventBridge → **SQS** → EventBridge Pipes or a small Lambda → `StartExecution`).
+
+- The queue **absorbs bursts**: 100,000 uploads in a few minutes become messages that are consumed at a
+  controlled rate (batch size, consumer concurrency) that stays under the Step Functions and Lambda quotas.
+- **Backpressure and retries:** a message stays in the queue until the execution is started; failed
+  messages go to a DLQ after `maxReceiveCount` – the same idea as our current EventBridge DLQ, but for
+  normal flow and not only for failures.
+- **Visibility:** queue depth and age of the oldest message show how far behind the system is.
+- **Ordering where it matters:** an SQS FIFO queue with `MessageGroupId = productId` would process
+  orders for the same hot product one after another (fewer transaction conflicts) and still in parallel
+  across products.
+- Combined with the Standard parent / Express child split from Q1 and a quota increase for state
+  transitions, this keeps 100,000 orders/hour within limits.
+
+### Q5. Data consistency and reliability
+
+**Two customers buy the last unit at the same time** – shown by T12 (two files uploaded at the same moment,
+P300 stock 1):
+
+1. Both executions may pass `CheckProduct` (a read, no lock).
+2. `ReserveInventory` is one DynamoDB transaction with the condition `availableQuantity >= 1`.
+   DynamoDB serialises the two transactions: exactly one succeeds (available 1 → 0, reserved 0 → 1).
+3. The other transaction fails its condition → `OutOfStockError` → the order is rejected as `OUT_OF_STOCK`
+   **before any payment**, so no refund is needed.
+4. Stock can never become negative and is never sold twice. In one test run the second order was already
+   stopped at the check (`INSUFFICIENT_STOCK`), in another at the reservation (`OUT_OF_STOCK`); both are the
+   designed behaviour.
+
+**Payment succeeds but a later operation fails:**
+
+- The most important later step, confirming the order *and* deducting stock, is **one transaction**, so the
+  order can never be confirmed without the stock deduction (or the other way round).
+- If `CommitOrder` (or anything after the payment) fails unexpectedly after its own retries, the workflow
+  runs the **compensation (saga) path**: `RefundPayment` (Payments `SUCCEEDED → REFUNDED`) →
+  `ReleaseInventory` (reserved stock back to available) → `RejectOrder` with `SYSTEM_ERROR` and
+  `refundStatus`. Both compensation steps are idempotent, so retrying them is safe.
+- If the notification fails after payment, nothing is undone: the order stays confirmed and only
+  `notificationStatus` becomes `FAILED` (A12, T13).
+- If a compensation step itself keeps failing, the execution ends in `CompensationFailed` with the order
+  ID, for manual handling (known limitation). In production we would alert on this state and use a
+  provider with authorize/capture, so money is only captured after the order is committed.
+
+---
+
+## 10. Cost Analysis
+
+### Why AWS (and not Azure Logic Apps / Functions)
+
+The assignment is defined on AWS services (Step Functions, Lambda, EventBridge, EventBridge Scheduler, S3,
+DynamoDB) and the account used has AWS Free-plan credits. As the numbers below show, the cost of this
+project is a few cents, so there was no reason to move to Azure to use Azure credit.
+
+### Prices used
+
+List prices (AWS pricing pages, us-east-1 reference; `eu-north-1` prices are the same or slightly different –
+check the AWS Pricing Calculator for exact regional values):
+
+| Service | Price |
+|---|---|
+| Step Functions Standard | $0.025 per 1,000 state transitions (retries count as transitions) |
+| Step Functions Express | $1.00 per 1M requests + duration (per GB-second, 64 MB steps) |
+| Lambda (arm64) | $0.20 per 1M requests + ~$0.0000133 per GB-second (free tier: 1M requests, 400,000 GB-s per month) |
+| DynamoDB on-demand | $0.625 per 1M write request units, $0.125 per 1M read request units (transactions cost 2×) |
+| EventBridge | AWS service events (S3 → default bus) and rule delivery: free |
+| EventBridge Scheduler | $1.00 per 1M invocations, 14M free per month |
+| S3 | ~$0.005 per 1,000 PUT, ~$0.0004 per 1,000 GET, storage negligible here |
+| CloudWatch Logs | ~$0.50 per GB ingested |
+
+### What this project actually used
+
+| Item | Usage during development and testing | Approx. cost |
+|---|---|---|
+| Order workflow | ~40 executions, ~600 state transitions | ~$0.02 |
+| Reporting workflow | ~10 executions | < $0.01 |
+| Lambda | a few hundred invocations | $0 (free tier) |
+| DynamoDB, S3, Scheduler, EventBridge | a few thousand requests | < $0.01 |
+| CloudWatch Logs | a few MB | < $0.01 |
+| **Total** | | **well under $1**, covered by the Free-plan credits |
+
+### Projection: 100,000 orders per hour
+
+Per successful order: ≈ 20 state transitions, ≈ 11 Lambda invocations (~0.1 s × 256 MB each),
+≈ 22 DynamoDB write units and ≈ 5 read units, 1 S3 PUT + 1 GET, ≈ 70 KB of logs.
+
+| Service | Per hour at 100,000 orders | Share |
+|---|---|---|
+| Step Functions Standard (2M transitions) | **≈ $50.00** | ≈ 89 % |
+| CloudWatch Logs (≈ 7 GB, level ALL with execution data) | ≈ $3.50 | 6 % |
+| DynamoDB on-demand | ≈ $1.45 | 3 % |
+| Lambda (1.1M requests, ≈ 27,500 GB-s) | ≈ $0.60 | 1 % |
+| S3 requests | ≈ $0.55 | 1 % |
+| EventBridge | $0 | – |
+| **Total** | **≈ $56 per hour** | |
+
+With the same workflow as **Express** (≈ 5 s per execution, 64 MB), orchestration would cost ≈ $0.10 for
+requests + ≈ $0.50 for duration ≈ **$0.60 per hour** instead of $50. At peak volume orchestration is
+therefore the main cost driver, which is why Q1 proposes a Standard + Express split, and why production
+logging should drop to level `ERROR` without execution data.
+
+### Decisions that keep the cost low
+
+- Scheduler **DISABLED by default**; every `sam deploy` resets it to disabled; turned on only for the demo.
+- 30-day log retention on every log group; on-demand DynamoDB (no idle capacity); no NAT gateways,
+  VPCs or always-on servers.
+- Direct service integrations instead of extra Lambdas (`SaveReport` → S3, `MarkNotificationFailed` → DynamoDB).
+- A $5 monthly AWS Budget with e-mail alerts.
+- After the demo: scheduler off, buckets emptied, `sam delete` (Section 7).
+
+---
+
+## 11. Known Limitations
+
+- **Stuck orders on a crashed execution.** If an execution is stopped manually or times out between
+  reservation and commit, the order stays `PROCESSING` with stock `RESERVED`. Production fix: reservation
+  expiry + a periodic cleanup workflow.
+- **Manual action after a failed compensation** (`CompensationFailed`), see Q5.
+- **Duplicate key is the `orderId` only.** A corrected order needs a new ID (A11). Two different files that
+  reuse an ID by mistake are treated as duplicates.
+- **Rejection notice after validation failures.** For orders rejected at `LoadOrder` / `ValidateOrder`
+  the customer is not looked up (the data in an invalid file is not trusted), so the rejection notice is
+  recorded as `SKIPPED_NO_CONTACT`.
+- **Simulated payment and notification.** Failures are produced by the `simulation` field (A17); there is no
+  real provider, no authorize/capture and no real e-mail.
+- **No strict first-come-first-served** for simultaneous orders on the same product (A8).
+- **Hot products** limit throughput through DynamoDB transaction conflicts (Q2, Q4).
+- **`ExecutionsFailed` includes business rejections** because rejected orders end in a Fail state (A18).
+- **Report window boundaries are in UTC**, and the GSI is eventually consistent: an order finalised in the
+  last moment before a window closes could in theory be missed by that report.
+- **Single region, single currency (USD)**, no authentication on the upload side (anyone with S3 write access
+  to `incoming/` can submit orders).
+- **Not tested by fault injection:** DynamoDB transaction conflicts, an unexpected error after payment
+  (refund path), Lambda throttling and the EventBridge DLQ are implemented and explained, but were not
+  triggered in the test runs.
+
+---
+
+## 12. Repository Structure
+
+```
+├── README.md                      this file
+├── template.yaml                  AWS SAM: all AWS resources
+├── samconfig.toml                 stack name, region, profile (no secrets)
+├── statemachines/
+│   ├── order-processing.asl.json  order workflow (ASL)
+│   └── reporting.asl.json         reporting workflow (ASL)
+├── functions/
+│   ├── shared/python/shared/      Lambda layer: errors, db, money, clock, rules, log
+│   └── <name>/app.py              14 Lambda functions
+├── config/
+│   ├── eventbridge-rule.json      deployed EventBridge rule (exported)
+│   └── scheduler.json             deployed EventBridge Scheduler schedule (exported)
+├── db/
+│   ├── data-model.md              DynamoDB data model
+│   └── seed/                      customers.json, products.json
+├── scripts/                       seed / reset DB, upload orders, scheduler control, scenario runner
+├── tests/
+│   ├── orders/                    sample order files T1–T13
+│   ├── unit/                      pytest unit tests
+│   └── test-results.md            test inputs, expected and actual results
+├── docs/architecture.svg          architecture diagram
+└── PLAN.md                        project plan and phase log (in Turkish)
+```
+
+No AWS credentials, access keys or passwords are stored in this repository: the CLI signs in with
+`aws login` and resource names are derived from the account at runtime.

@@ -1,0 +1,52 @@
+{
+  "_comment": "Exported from the deployed stack (aws events describe-rule / list-targets-by-rule). Source of truth: template.yaml (OrderUploadedRule).",
+  "Name": "se4458-order-uploaded",
+  "EventBusName": "default",
+  "State": "ENABLED",
+  "Description": "Start the order workflow when a JSON order file lands in incoming/",
+  "EventPattern": {
+    "detail-type": [
+      "Object Created"
+    ],
+    "source": [
+      "aws.s3"
+    ],
+    "detail": {
+      "bucket": {
+        "name": [
+          "se4458-orders-<ACCOUNT_ID>"
+        ]
+      },
+      "object": {
+        "key": [
+          {
+            "wildcard": "incoming/*.json"
+          }
+        ]
+      }
+    }
+  },
+  "Targets": [
+    {
+      "Id": "OrderProcessingWorkflow",
+      "Arn": "arn:aws:states:eu-north-1:<ACCOUNT_ID>:stateMachine:se4458-order-processing",
+      "RoleArn": "arn:aws:iam::<ACCOUNT_ID>:role/se4458-order-processing-OrderUploadedRuleRole-OZtg7JZFOZpV",
+      "InputTransformer": {
+        "InputPathsMap": {
+          "bucket": "$.detail.bucket.name",
+          "eventId": "$.id",
+          "eventTime": "$.time",
+          "key": "$.detail.object.key"
+        },
+        "InputTemplate": "{\"source\": {\"bucket\": <bucket>, \"key\": <key>, \"eventId\": <eventId>, \"eventTime\": <eventTime>}}"
+      },
+      "DeadLetterConfig": {
+        "Arn": "arn:aws:sqs:eu-north-1:<ACCOUNT_ID>:se4458-eventbridge-dlq"
+      },
+      "RetryPolicy": {
+        "MaximumRetryAttempts": 185,
+        "MaximumEventAgeInSeconds": 86400
+      }
+    }
+  ]
+}
