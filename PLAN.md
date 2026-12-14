@@ -499,10 +499,24 @@ se4458-assignment3/
 ### Faz 4 — S3 → EventBridge tetikleme
 1. Rule + InputTransformer + SFN hedef rolü.
 2. (Ops.) Hedef retry policy + DLQ.
-3. `upload_order.sh T1` → execution otomatik başlıyor mu?
+3. `upload_order.py T1` → execution otomatik başlıyor mu?
 4. Negatif kontrol: `reports/` veya `.txt` yüklemesi workflow tetiklememeli.
 
 **Bitti:** Dosya yükleyince workflow kendiliğinden çalışıyor, ilgisiz yüklemeler filtreleniyor.
+
+**Durum (2026-12-14): ✅ Tamamlandı** (branch `faz-4-eventbridge-trigger`).
+- `template.yaml`: `se4458-order-uploaded` rule (pattern §7, InputTransformer → `{"source": {bucket, key, eventId, eventTime}}`),
+  hedef rolü (`states:StartExecution`, yalnızca bu state machine; `aws:SourceAccount` koşulu),
+  RetryPolicy 24 saat / 185 deneme, DLQ `se4458-eventbridge-dlq` (SQS, 14 gün, SSE; queue policy yalnızca bu rule'a izin verir).
+- `scripts/upload_order.py` (plandaki `upload_order.sh` yerine, diğer scriptlerle aynı profil/bölge): dosyayı `incoming/`'a yükler,
+  EventBridge'in başlattığı execution'ı input'taki key'den bulur, sonucu ve DB kaydını yazdırır. `--key` ile negatif kontrol.
+- Sonuçlar (S3 yüklemesiyle, elle StartExecution yok): T1 CONFIRMED 395, T4 CUSTOMER_BLOCKED, T2b INVALID_FORMAT,
+  T6 CONFIRMED, T7 PAYMENT_DECLINED + RELEASED, T8 DuplicateIgnored.
+- T12a/b aynı anda yüklendi: ikisi de CheckProduct'tan geçti, gerçek yarış ReserveInventory transaction'ında çözüldü
+  (ORD-1201 CONFIRMED, ORD-1202 `OUT_OF_STOCK` @ReserveInventory, P300 0/0/0). Faz 3'teki koşuda ise ikinci sipariş
+  daha CheckProduct'ta elenmişti → iki savunma katmanı da gerçek ortamda görüldü (video için iyi örnek).
+- Negatif kontroller: `notes/x.json`, `manual/x.json`, `incoming/x.txt` → 30 sn içinde execution yok. DLQ boş.
+- DLQ yolu zorla (izni bozarak) test edilmedi; README'de "tasarım gereği" olarak anlatılacak.
 
 ### Faz 5 — Raporlama + Scheduler
 1. `reporting.asl.json` + generate-report.
