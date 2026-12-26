@@ -56,6 +56,7 @@ Globals:
     Handler: app.handler
     MemorySize: 256
     Timeout: 10
+    Tracing: Active              # AWS X-Ray
     Layers:
       - !Ref SharedLayer
     LoggingConfig:
@@ -484,6 +485,8 @@ Resources:
     Properties:
       Name: !Sub '${ProjectPrefix}-order-processing'
       Type: STANDARD
+      Tracing:
+        Enabled: true              # AWS X-Ray: one trace per execution
       DefinitionUri: statemachines/order-processing.asl.json
       DefinitionSubstitutions:
         LoadOrderFunctionArn: !GetAtt LoadOrderFunction.Arn
@@ -661,6 +664,8 @@ Resources:
     Properties:
       Name: !Sub '${ProjectPrefix}-reporting'
       Type: STANDARD
+      Tracing:
+        Enabled: true              # AWS X-Ray: one trace per execution
       DefinitionUri: statemachines/reporting.asl.json
       DefinitionSubstitutions:
         GenerateReportFunctionArn: !GetAtt GenerateReportFunction.Arn
@@ -813,9 +818,60 @@ Resources:
                 "title": "Recent order outcomes, retries and handled failures", "region": "${AWS::Region}", "view": "table",
                 "query": "SOURCE '/aws/lambda/${ProjectPrefix}-commit-order' | SOURCE '/aws/lambda/${ProjectPrefix}-reject-order' | SOURCE '/aws/lambda/${ProjectPrefix}-process-payment' | SOURCE '/aws/lambda/${ProjectPrefix}-reserve-inventory' | SOURCE '/aws/lambda/${ProjectPrefix}-register-order' | SOURCE '/aws/lambda/${ProjectPrefix}-send-notification' | fields @timestamp, step, orderId, message, reason, failedStep | filter message in [\"Order confirmed, inventory updated\", \"Order rejected\", \"Duplicate order submission ignored\"] or level like /WARN/ | sort @timestamp desc | limit 30"
               }
+            },
+            {
+              "type": "metric", "x": 0, "y": 19, "width": 9, "height": 6,
+              "properties": {
+                "title": "Workflow duration, P50 and P95 (ms)", "region": "${AWS::Region}", "view": "timeSeries", "period": 300,
+                "metrics": [
+                  ["AWS/States", "ExecutionTime", "StateMachineArn", "${OrderProcessingStateMachine}", {"stat": "p50", "label": "order workflow P50"}],
+                  ["...", {"stat": "p95", "label": "order workflow P95"}],
+                  ["...", "${ReportingStateMachine}", {"stat": "p95", "label": "reporting workflow P95"}]
+                ]
+              }
+            },
+            {
+              "type": "metric", "x": 9, "y": 19, "width": 9, "height": 6,
+              "properties": {
+                "title": "Lambda duration, P95 per function (ms)", "region": "${AWS::Region}", "view": "timeSeries", "period": 300,
+                "metrics": [
+                  [{"expression": "SEARCH('{AWS/Lambda,FunctionName} MetricName=\"Duration\" ${ProjectPrefix}-', 'p95', 300)", "id": "p95"}]
+                ]
+              }
+            },
+            {
+              "type": "alarm", "x": 18, "y": 19, "width": 6, "height": 6,
+              "properties": { "title": "Technical errors", "alarms": ["${TechnicalErrorAlarm.Arn}"] }
             }
           ]
         }
+
+  # Rejected orders also end in a Fail state, so an alarm on ExecutionsFailed would ring for
+  # every blocked customer. This one counts only errors that are not business decisions.
+  TechnicalErrorMetricFilter:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref OrderWorkflowLogGroup
+      FilterPattern: '{ $.type = "ExecutionFailed" && ($.details.error = "SYSTEM_ERROR" || $.details.error = "CompensationFailed" || $.details.error = "PersistenceFailed") }'
+      MetricTransformations:
+        - MetricNamespace: !Ref ProjectPrefix
+          MetricName: TechnicalErrors
+          MetricValue: '1'
+          DefaultValue: 0
+
+  TechnicalErrorAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectPrefix}-technical-errors'
+      AlarmDescription: An order failed because of a technical error (SYSTEM_ERROR, CompensationFailed or PersistenceFailed)
+      Namespace: !Ref ProjectPrefix
+      MetricName: TechnicalErrors
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
 
   RejectionsByStepQuery:
     Type: AWS::Logs::QueryDefinition
