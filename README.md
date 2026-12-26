@@ -723,7 +723,7 @@ cannot be expressed with a JSONPath Choice rule. The rest of the workflow uses J
 Input from EventBridge Scheduler: `{"scheduledTime": "<aws.scheduler.scheduled-time>", "windowMinutes": 5}`
 
 ```mermaid
-flowchart LR
+flowchart TD
     Start([EventBridge Scheduler]) --> GenerateReport[GenerateReport<br/>Lambda: query orders of the period] --> HasOrders{HasOrders?}
     HasOrders -- yes --> SaveReport[SaveReport<br/>S3 putObject] --> ReportGenerated([ReportGenerated: Succeed])
     HasOrders -- no --> MarkEmptyReport[MarkEmptyReport<br/>adds a note] --> SaveReport
