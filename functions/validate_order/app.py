@@ -25,6 +25,11 @@ def _matches(value, pattern: str) -> bool:
     return isinstance(value, str) and re.fullmatch(pattern, value) is not None
 
 
+def _one_of(value, allowed: set[str]) -> bool:
+    """Set membership that also works for lists and objects, which cannot be looked up in a set."""
+    return isinstance(value, str) and value in allowed
+
+
 def validate(order) -> list[str]:
     if not isinstance(order, dict):
         return ["Order must be a JSON object"]
@@ -61,10 +66,10 @@ def validate(order) -> list[str]:
                 errors.append(f"items[{i}].quantity must be an integer between "
                               f"{rules.MIN_QUANTITY} and {rules.MAX_QUANTITY}")
 
-    if order.get("paymentMethod") not in rules.PAYMENT_METHODS:
+    if not _one_of(order.get("paymentMethod"), rules.PAYMENT_METHODS):
         errors.append(f"paymentMethod must be one of {sorted(rules.PAYMENT_METHODS)}")
 
-    if order.get("deliveryType") not in rules.DELIVERY_TYPES:
+    if not _one_of(order.get("deliveryType"), rules.DELIVERY_TYPES):
         errors.append(f"deliveryType must be one of {sorted(rules.DELIVERY_TYPES)}")
 
     simulation = order.get("simulation")

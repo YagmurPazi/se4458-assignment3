@@ -7,8 +7,9 @@ Order identity (assumption A2):
   * a usable orderId in the file  -> that id
   * otherwise (unreadable file, missing/invalid id) -> "INVALID-<file name>"
 
-Safety: the write only succeeds if the order does not exist yet or is still
-PROCESSING, so a bad re-submission can never overwrite a finished order.
+Safety: the write only succeeds if the order does not exist yet, or is still
+PROCESSING and was registered by this same execution. A bad re-submission can
+therefore never overwrite a finished order or one that another execution is processing.
 
 Input : {"order": {...} | null, "source": {"bucket", "key"}, "executionArn",
          "rejection": {"reason", "failedStep", "details"}, "pricing": {...} | null,
@@ -79,7 +80,8 @@ def handler(event, context):
         db.orders().update_item(
             Key={"orderId": order_id},
             UpdateExpression="SET " + ", ".join(sets),
-            ConditionExpression="attribute_not_exists(orderId) OR #status = :processing",
+            ConditionExpression=("attribute_not_exists(orderId) OR "
+                                 "(#status = :processing AND executionArn = :exec)"),
             ExpressionAttributeNames={"#status": "status"},
             ExpressionAttributeValues=values,
         )
@@ -87,7 +89,7 @@ def handler(event, context):
         if not db.is_conditional_failure(err):
             raise
         existing = db.get_order(order_id) or {}
-        log.warning("Order already finalised; rejection not persisted",
+        log.warning("Order is finalised or owned by another execution; rejection not persisted",
                     extra={"orderId": order_id, "existingStatus": existing.get("status"), "reason": reason})
         return {"orderId": order_id, "status": db.REJECTED, "reason": reason, "persisted": False}
 

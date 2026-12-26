@@ -72,3 +72,10 @@ def test_unknown_fields_and_client_prices_do_not_make_an_order_invalid():
     order = with_change(coupon="FREE100", totalAmount=1,
                         items=[{"productId": "P100", "quantity": 2, "unitPrice": 0.01}])
     assert validate(order) == []
+
+
+@pytest.mark.parametrize("field", ["paymentMethod", "deliveryType"])
+@pytest.mark.parametrize("value", [["CREDIT_CARD"], {"type": "EXPRESS"}, 5, None])
+def test_payment_and_delivery_of_wrong_type_are_reported_not_crashing(field, value):
+    errors = validate(with_change(**{field: value}))
+    assert len(errors) == 1 and errors[0].startswith(field)
