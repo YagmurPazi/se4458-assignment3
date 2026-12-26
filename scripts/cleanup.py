@@ -1,4 +1,4 @@
-"""Remove every AWS resource of this project (Faz 9). Run only AFTER the demo video is recorded.
+"""Remove every AWS resource of this project. Run only AFTER the demo video is recorded.
 
     .venv/bin/python scripts/cleanup.py --dry-run     # list what would be deleted, change nothing
     .venv/bin/python scripts/cleanup.py               # delete (asks you to type the stack name)

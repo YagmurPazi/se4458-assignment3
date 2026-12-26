@@ -265,7 +265,7 @@
 
     "CommitOrder": {
       "Type": "Task",
-      "Comment": "One transaction: order CONFIRMED + reserved stock deducted from on-hand stock.",
+      "Comment": "One transaction: order CONFIRMED + reserved stock deducted from on-hand stock. Idempotent, so a timeout is retried too.",
       "Resource": "${CommitOrderFunctionArn}",
       "Parameters": {
         "orderId.$": "$.order.orderId",
@@ -277,7 +277,7 @@
       "Retry": [
         { "ErrorEquals": ["TransactionConflictError"], "IntervalSeconds": 1, "MaxAttempts": 5, "BackoffRate": 1.5, "JitterStrategy": "FULL" },
         {
-          "ErrorEquals": ["Lambda.ServiceException", "Lambda.AWSLambdaException", "Lambda.SdkClientException", "Lambda.TooManyRequestsException"],
+          "ErrorEquals": ["Lambda.ServiceException", "Lambda.AWSLambdaException", "Lambda.SdkClientException", "Lambda.TooManyRequestsException", "Sandbox.Timedout", "Lambda.Unknown", "States.Timeout"],
           "IntervalSeconds": 2, "MaxAttempts": 3, "BackoffRate": 2, "JitterStrategy": "FULL"
         }
       ],
@@ -412,7 +412,7 @@
 
     "RefundAfterError": {
       "Type": "Task",
-      "Comment": "Compensation for an unexpected error: refund if a payment was taken (no-op otherwise).",
+      "Comment": "Compensation for an unexpected error: refund if a payment was taken and the order is not confirmed (no-op otherwise).",
       "Resource": "${RefundPaymentFunctionArn}",
       "Parameters": { "orderId.$": "$.order.orderId" },
       "ResultPath": "$.refund",
@@ -423,7 +423,16 @@
       "Catch": [
         { "ErrorEquals": ["States.ALL"], "ResultPath": "$.compensationError", "Next": "CompensationFailed" }
       ],
-      "Next": "ReleaseAfterError"
+      "Next": "IsAlreadyConfirmed"
+    },
+
+    "IsAlreadyConfirmed": {
+      "Type": "Choice",
+      "Comment": "CommitOrder may have confirmed the order although its reply was lost. Then nothing is undone.",
+      "Choices": [
+        { "Variable": "$.refund.orderConfirmed", "BooleanEquals": true, "Next": "SendConfirmation" }
+      ],
+      "Default": "ReleaseAfterError"
     },
 
     "ReleaseAfterError": {

@@ -104,7 +104,7 @@ The assignment requires that the rule starts the workflow only for relevant even
 | `send-notification` | Simulated customer notification | Orders |
 | `generate-report` | Summary of orders finalised in the reporting window | Orders GSI (read) |
 
-Every function has only the IAM permissions it needs (SAM policy templates per function), its own log group
+Every function has only the DynamoDB actions it uses, on the tables it uses (`load-order` has S3 read access to the orders bucket), its own log group
 with 30-day retention, and JSON structured logs. Shared code (error types, DynamoDB helpers, money, time
 and business-rule constants) is in a Lambda layer: [`functions/shared/python/shared/`](functions/shared/python/shared/).
 
@@ -143,7 +143,9 @@ flowchart TD
     CanFulfill -- item unavailable --> SetItemsUnavailable --> RejectOrder
     ReserveInventory -. out of stock .-> SetOutOfStock --> RejectOrder
     ProcessPayment -. declined or retries used up .-> ReleaseAfterPaymentFailure --> SetPaymentFailed --> RejectOrder
-    CommitOrder -. unexpected error .-> RefundAfterError --> ReleaseAfterError --> SetSystemError --> RejectOrder
+    CommitOrder -. unexpected error .-> RefundAfterError --> IsAlreadyConfirmed{IsAlready<br/>Confirmed?}
+    IsAlreadyConfirmed -- no --> ReleaseAfterError --> SetSystemError --> RejectOrder
+    IsAlreadyConfirmed -- yes --> SendConfirmation
     RejectOrder --> SendRejectionNotice --> OrderRejected([OrderRejected: Fail])
 
     classDef ok fill:#b2f2bb,stroke:#2b8a3e,color:#000
@@ -431,7 +433,7 @@ the rare error routes:
 
     "CommitOrder": {
       "Type": "Task",
-      "Comment": "One transaction: order CONFIRMED + reserved stock deducted from on-hand stock.",
+      "Comment": "One transaction: order CONFIRMED + reserved stock deducted from on-hand stock. Idempotent, so a timeout is retried too.",
       "Resource": "arn:aws:lambda:eu-north-1:123456789012:function:se4458-commit-order",
       "Parameters": {
         "orderId.$": "$.order.orderId",
@@ -443,7 +445,7 @@ the rare error routes:
       "Retry": [
         { "ErrorEquals": ["TransactionConflictError"], "IntervalSeconds": 1, "MaxAttempts": 5, "BackoffRate": 1.5, "JitterStrategy": "FULL" },
         {
-          "ErrorEquals": ["Lambda.ServiceException", "Lambda.AWSLambdaException", "Lambda.SdkClientException", "Lambda.TooManyRequestsException"],
+          "ErrorEquals": ["Lambda.ServiceException", "Lambda.AWSLambdaException", "Lambda.SdkClientException", "Lambda.TooManyRequestsException", "Sandbox.Timedout", "Lambda.Unknown", "States.Timeout"],
           "IntervalSeconds": 2, "MaxAttempts": 3, "BackoffRate": 2, "JitterStrategy": "FULL"
         }
       ],
@@ -578,7 +580,7 @@ the rare error routes:
 
     "RefundAfterError": {
       "Type": "Task",
-      "Comment": "Compensation for an unexpected error: refund if a payment was taken (no-op otherwise).",
+      "Comment": "Compensation for an unexpected error: refund if a payment was taken and the order is not confirmed (no-op otherwise).",
       "Resource": "arn:aws:lambda:eu-north-1:123456789012:function:se4458-refund-payment",
       "Parameters": { "orderId.$": "$.order.orderId" },
       "ResultPath": "$.refund",
@@ -589,7 +591,16 @@ the rare error routes:
       "Catch": [
         { "ErrorEquals": ["States.ALL"], "ResultPath": "$.compensationError", "Next": "CompensationFailed" }
       ],
-      "Next": "ReleaseAfterError"
+      "Next": "IsAlreadyConfirmed"
+    },
+
+    "IsAlreadyConfirmed": {
+      "Type": "Choice",
+      "Comment": "CommitOrder may have confirmed the order although its reply was lost. Then nothing is undone.",
+      "Choices": [
+        { "Variable": "$.refund.orderConfirmed", "BooleanEquals": true, "Next": "SendConfirmation" }
+      ],
+      "Default": "ReleaseAfterError"
     },
 
     "ReleaseAfterError": {
@@ -698,7 +709,7 @@ the rare error routes:
 | Required element | Where |
 |---|---|
 | Task states invoking Lambda | 15 Lambda task states calling 13 functions (plus one direct DynamoDB task, `MarkNotificationFailed`) |
-| Choice | `IsOrderValid`, `IsDuplicate`, `CanFulfill` |
+| Choice | `IsOrderValid`, `IsDuplicate`, `CanFulfill`, `IsAlreadyConfirmed` |
 | Parallel | `RunChecks` – customer check and product checks do not depend on each other |
 | Map | `CheckItems` – one `CheckProduct` per order item |
 | Retry | Every Lambda task retries `Lambda.*` service errors (2 s, ×3, backoff 2, full jitter). Business retries: `TransientPaymentError` (payment), `TransactionConflictError` (reserve / commit / release), `NotificationError` (notification) |
@@ -748,7 +759,7 @@ flowchart TD
       "Type": "Task",
       "Comment": "Queries ProcessedDateIndex for the window and builds the summary (counts, revenue, timestamp).",
       "Resource": "arn:aws:lambda:eu-north-1:123456789012:function:se4458-generate-report",
-      "TimeoutSeconds": 60,
+      "TimeoutSeconds": 310,
       "Retry": [
         {
           "ErrorEquals": ["Lambda.ServiceException", "Lambda.AWSLambdaException", "Lambda.SdkClientException", "Lambda.TooManyRequestsException"],
@@ -817,10 +828,10 @@ Example report (T11, generated by the scheduler):
 
 ```json
 {
-  "reportId": "RPT-20261226T192500Z-2abaf1",
-  "generatedAt": "2026-12-26T19:25:29.300Z",
-  "periodStart": "2026-12-26T19:20:00.000Z",
-  "periodEnd": "2026-12-26T19:25:00.000Z",
+  "reportId": "RPT-20261226T194500Z-a5cddd",
+  "generatedAt": "2026-12-26T19:45:28.213Z",
+  "periodStart": "2026-12-26T19:40:00.000Z",
+  "periodEnd": "2026-12-26T19:45:00.000Z",
   "windowMinutes": 5,
   "totalProcessedOrders": 12,
   "successfulOrders": 6,
@@ -882,8 +893,8 @@ Each row follows the format required by the assignment: scenario → decision �
 | A7 | When is inventory updated? | **Reservation model**: reserve before payment, deduct physical stock only when the order is confirmed, release on failure | No customer is charged for stock that is gone; failed payments need no refund; physical stock changes only for successful orders | `reserve-inventory` (available − q, reserved + q) → `process-payment` → `commit-order` (reserved − q, onHand − q) or `release-inventory` | Stock is held for the few seconds the payment takes |
 | A8 | Two executions want the last unit at the same time | The first transaction to reach DynamoDB wins; the other is rejected **before payment** | DynamoDB conditional transactions are atomic | Condition `availableQuantity >= q` in one `TransactWriteItems` for all items. The loser is rejected as `INSUFFICIENT_STOCK` (at the check) or `OUT_OF_STOCK` (at the reservation) – T12 showed both | Arrival order is not strictly first-come-first-served (no global queue) |
 | A9 | Temporary vs permanent payment failures | Separate error types: `TransientPaymentError` (e.g. gateway timeout) is retried; `PaymentDeclinedError` (e.g. card declined) is not | Retrying a declined card does not help; retrying a timeout usually does | Retry 2 s, ×3, backoff 2, jitter. Retries exhausted → `PAYMENT_UNAVAILABLE`; declined → `PAYMENT_DECLINED`; both release the reservation | In production the split would come from the provider's response codes |
-| A10 | Payment succeeded but a later step fails | Confirmation and stock deduction are one transaction, so they cannot diverge. An unexpected error after payment is compensated: refund → release → reject (`SYSTEM_ERROR`) | Saga pattern: undo completed steps instead of leaving a paid but unconfirmed order | Catch on `CommitOrder` → `RefundAfterError` → `ReleaseAfterError` → `SetSystemError`; both compensation Lambdas are idempotent | If a compensation itself fails after retries the execution ends in `CompensationFailed` and needs manual action |
-| A11 | How are duplicate submissions identified? | By `orderId`, permanently unique. Any later file with the same `orderId` – even if the first was rejected – is a duplicate and is ignored | One order = one payment and one stock deduction, also when S3/EventBridge deliver an event twice | `register-order`: `PutItem` with `attribute_not_exists(orderId)` → Choice `IsDuplicate` → `DuplicateIgnored` (Succeed). Payment and stock steps are additionally idempotent. `reject-order` can only reject an order that its own execution registered, so an invalid file that reuses the ID of an order in progress cannot cancel it | A customer must use a new `orderId` to resubmit a corrected order |
+| A10 | Payment succeeded but a later step fails | Confirmation and stock deduction are one transaction, so they cannot diverge. An unexpected error after payment is compensated: refund → release → reject (`SYSTEM_ERROR`) | Saga pattern: undo completed steps instead of leaving a paid but unconfirmed order | Catch on `CommitOrder` → `RefundAfterError` → `ReleaseAfterError` → `SetSystemError`; both compensation Lambdas are idempotent. The refund and the check "order is not `CONFIRMED`" are one transaction: if the commit succeeded and only its reply was lost, nothing is refunded and `IsAlreadyConfirmed` continues with the confirmation | If a compensation itself fails after retries the execution ends in `CompensationFailed` and needs manual action |
+| A11 | How are duplicate submissions identified? | By `orderId`, permanently unique. Any later file with the same `orderId` – even if the first was rejected – is a duplicate and is ignored | One order = one payment and one stock deduction, also when S3/EventBridge deliver an event twice | `register-order`: `PutItem` with `attribute_not_exists(orderId)` → Choice `IsDuplicate` → `DuplicateIgnored` (Succeed). Payment and stock steps are additionally idempotent. `reject-order` can only reject an order that its own execution registered, so an invalid file that reuses the ID of an order in progress cannot cancel it | A customer must use a new `orderId` to resubmit a corrected order. A duplicate, or an invalid file that reuses an existing ID, gets no database record of its own; it is visible in the execution history and the logs |
 | A12 | Customer notification fails | Retry twice, then keep the order `CONFIRMED` and mark `notificationStatus = FAILED`. A failed rejection notice is ignored | Notification comes after payment and the workflow never goes back, so it can never repeat the payment | `SendConfirmation` Retry → Catch → `MarkNotificationFailed` (direct DynamoDB update) → `OrderConfirmed` | No automatic re-send; the status shows which customers were not notified |
 | A13 | Reporting period | Demo: every 5 minutes, window `[scheduledTime − 5 min, scheduledTime)`. Production: daily at 23:00 Europe/Istanbul with a 1440-minute window (template parameters) | The scheduler's *planned* time is used, so consecutive windows never overlap or leave gaps even if a run starts late | Scheduler input `<aws.scheduler.scheduled-time>`; `generate-report` queries the GSI per day in the window. Times are stored in UTC | An order finalised exactly at a window boundary belongs to the next window (half-open interval) |
 | A14 | No orders in the period | A report is still written with all counts 0 and a note | A missing report then always means a failure | Choice `HasOrders` → `MarkEmptyReport` | – |
@@ -907,7 +918,8 @@ Each row follows the format required by the assignment: scenario → decision �
 | DynamoDB transaction conflict / throttling | Reserve, Commit, Release | Retry `TransactionConflictError` (1 s, ×5) | Recovers transparently | design |
 | Temporary payment failure | ProcessPayment | Retry `TransientPaymentError` (×3) | Recovers → `CONFIRMED` | T6 |
 | Payment declined / retries exhausted | ProcessPayment | Catch → ReleaseInventory | `PAYMENT_DECLINED` / `PAYMENT_UNAVAILABLE`, stock released | T7 |
-| Unexpected error after payment | CommitOrder (and others) | Catch → Refund → Release | `SYSTEM_ERROR`, payment refunded | T16 |
+| Unexpected error after payment | CommitOrder | Catch → Refund → Release | `SYSTEM_ERROR`, payment refunded | T16 |
+| Commit succeeded, reply lost | CommitOrder | Retry; then Refund detects the confirmed order → `IsAlreadyConfirmed` | `CONFIRMED`, payment kept | T19 |
 | Notification failure | SendConfirmation | Retry → Catch → MarkNotificationFailed | `CONFIRMED`, `notificationStatus = FAILED`, Succeed | T13 |
 | Duplicate submission | IsDuplicate | Choice | `DuplicateIgnored`, Succeed | T8 |
 | Lambda throttling / service errors | every Lambda task | Common Retry with full jitter | Recovers transparently | design |
@@ -1011,19 +1023,20 @@ full table with execution IDs: [`tests/test-results.md`](tests/test-results.md).
 | T8 | Duplicate submission | `T8_duplicate_of_T1.json` (T1 content, new file) | No second payment / deduction | DuplicateIgnored; payment and stock unchanged | ✅ |
 | T9 | Inventory after success | (after T1, T5, T6) | Inventory updated correctly | onHand = available = seed − sold, reserved 0 | ✅ |
 | T10 | Price change after completion | P100 $150 → $200, then `T10_after_price_change.json` | Old amount unchanged | ORD-1001 still $395 (P100 at $150); ORD-1010 $200 | ✅ |
-| T11 | Scheduled workflow | scheduler enabled | Report generated automatically | Scheduler run at 19:25 UTC (2026-12-26); report 12 / 6 / 6 / $2642 = database | ✅ |
-| T12 | Extra: last unit, two orders at once | `T12a/b_last_unit.json` uploaded in parallel | One confirmed, one rejected | ORD-1201 confirmed, ORD-1202 rejected; P300 0/0/0 | ✅ |
+| T11 | Scheduled workflow | scheduler enabled | Report generated automatically | Scheduler run at 19:45 UTC (2026-12-26); report 12 / 6 / 6 / $2642 = database | ✅ |
+| T12 | Extra: last unit, two orders at once | `T12a/b_last_unit.json` uploaded in parallel | One confirmed, one rejected | ORD-1202 confirmed, ORD-1201 rejected; P300 0/0/0 | ✅ |
 | T13 | Extra: notification failure | `T13_notification_failure.json` | Confirmed, payment once | CONFIRMED, notification FAILED, 1 payment attempt | ✅ |
 | T14 | Extra: event filter | T1 content uploaded as `notes/T1_valid.json`, `manual/T1_valid.json`, `incoming/T1_valid.txt`, `incoming/T1_valid.JSON` | No execution started | 0 executions started (checked 25 s after the uploads, 2026-12-14 14:45 UTC); files deleted afterwards | ✅ |
 | T15 | Extra: validation edge cases | T1 content with `orderId` `"ORD-1001\n"` and `"ORD-01001"`, `customerId` `" CUST-101 "`; T1 with `unitPrice: 0.01` and `totalAmount: 1` in the file (uploaded after T1) | First three rejected, ORD-1001 untouched; client price ignored | INVALID_ORDER @ValidateOrder for all three (no second payment for ORD-1001); ORD-1902 CONFIRMED at **$395** from database prices (2026-12-14) | ✅ |
 | T16 | Extra: error after payment | Order for a temporary product whose `onHandQuantity` was set to 0 in the database, so `CommitOrder` fails after the payment | Payment refunded, stock released, order rejected | Payment `REFUNDED`, reservation `RELEASED`, order REJECTED / SYSTEM_ERROR (2026-12-26) | ✅ |
 | T17 | Extra: invalid file reuses the ID of an order in progress | 8 valid orders; for each, a file with the same `orderId` and quantity −1 uploaded while the order was being processed | Valid orders are not affected | All 8 valid orders CONFIRMED, all 8 invalid files INVALID_ORDER (2026-12-26) | ✅ |
 | T18 | Extra: 10 orders at once for one product | 10 orders of 3 units each uploaded in parallel, stock 10 | 3 confirmed, no overselling | 3 CONFIRMED, 7 rejected, stock 1/1/0 (onHand/available/reserved) (2026-12-26) | ✅ |
+| T19 | Extra: commit succeeded but its reply was lost | Temporary copy of the workflow in which `CommitOrder` is always followed by `RefundAfterError` | Order stays confirmed and paid | Path `RefundAfterError` → `IsAlreadyConfirmed` → `SendConfirmation`; order CONFIRMED, payment `SUCCEEDED`, stock deducted once (2026-12-26) | ✅ |
 
-T14–T18 were run by hand and are not part of `run_scenarios.py`; their test data was deleted afterwards.
+T14–T19 were run by hand and are not part of `run_scenarios.py`; their test data was deleted afterwards.
 
-Unit tests (`tests/unit`, 70 tests): validation rules (including IDs with spaces, a trailing newline or a leading zero, and
-fields of the wrong type), unreadable files, who may reject an order, pricing (discount boundary at $500, express), payment
+Unit tests (`tests/unit`, 75 tests): validation rules (including IDs with spaces, a trailing newline or a leading zero, and
+fields of the wrong type), unreadable files, who may reject an order, when a payment is refunded, pricing (discount boundary at $500, express), payment
 simulation, report window and summary.
 
 ---
@@ -1121,9 +1134,9 @@ Nothing is lost or processed twice (DLQ + idempotency), but nothing controls the
   messages go to a DLQ after `maxReceiveCount` – the same idea as our current EventBridge DLQ, but for
   normal flow and not only for failures.
 - **Visibility:** queue depth and age of the oldest message show how far behind the system is.
-- **Ordering where it matters:** an SQS FIFO queue with `MessageGroupId = productId` would process
-  orders for the same hot product one after another (fewer transaction conflicts) and still in parallel
-  across products.
+- **What SQS does not solve:** the queue controls how fast executions *start*, not how they overlap afterwards, and
+  one order can contain several products, so a FIFO queue grouped by product would not serialise the stock updates.
+  Correct stock still comes from the conditional transactions; a lower consumer concurrency only makes conflicts rarer.
 - Combined with the Standard parent / Express child split from Q1 and a quota increase for state
   transitions, this keeps 100,000 orders/hour within limits.
 
@@ -1145,10 +1158,13 @@ P300 stock 1):
 
 - The most important later step, confirming the order *and* deducting stock, is **one transaction**, so the
   order can never be confirmed without the stock deduction (or the other way round).
-- If `CommitOrder` (or anything after the payment) fails unexpectedly after its own retries, the workflow
+- If `CommitOrder` fails unexpectedly after its own retries, the workflow
   runs the **compensation (saga) path**: `RefundPayment` (Payments `SUCCEEDED → REFUNDED`) →
   `ReleaseInventory` (reserved stock back to available) → `RejectOrder` with `SYSTEM_ERROR` and
   `refundStatus`. Both compensation steps are idempotent, so retrying them is safe. T16 shows this path.
+- If `CommitOrder` *did* confirm the order but its reply was lost (for example a timeout), a refund would be wrong.
+  The step is idempotent and is retried first; after that, `RefundPayment` refunds only if the order is not
+  `CONFIRMED` (one transaction), otherwise the workflow continues with the confirmation (T19).
 - If the notification fails after payment, nothing is undone: the order stays confirmed and only
   `notificationStatus` becomes `FAILED` (A12, T13).
 - If a compensation step itself keeps failing, the execution ends in `CompensationFailed` with the order
@@ -1185,12 +1201,13 @@ check the AWS Pricing Calculator for exact regional values):
 
 | Item | Usage during development and testing | Approx. cost |
 |---|---|---|
-| Order workflow | ~40 executions, ~600 state transitions | ~$0.02 |
+| Order workflow | ~290 executions, ~4,500 state transitions (estimated) | ~$0.11 at list price (4,000 per month are free) |
 | Reporting workflow | ~10 executions | < $0.01 |
-| Lambda | a few hundred invocations | $0 (free tier) |
-| DynamoDB, S3, Scheduler, EventBridge | a few thousand requests | < $0.01 |
-| CloudWatch Logs | a few MB | < $0.01 |
-| **Total** | | **well under $1**, covered by the Free-plan credits |
+| Lambda | ~2,300 invocations | $0 (free tier) |
+| DynamoDB | ~70,000 write units, mostly the 8,000-order report test (Section 11) | ~$0.04 |
+| S3, Scheduler, EventBridge | a few hundred requests | < $0.01 |
+| CloudWatch Logs | ~50 MB | ~$0.02 |
+| **Total** | | **about $0.20 at list prices**; Cost Explorer shows $0 for December (checked 2026-12-26) |
 
 ### Projection: 100,000 orders per hour
 
@@ -1225,7 +1242,7 @@ logging should drop to level `ERROR` without execution data.
 
 ## 11. Known Limitations
 
-- **Stuck orders on a crashed execution.** If an execution is stopped manually or times out between
+- **Stuck orders on a crashed execution.** If an execution is stopped or aborted between
   reservation and commit, the order stays `PROCESSING` with stock `RESERVED`. Production fix: reservation
   expiry + a periodic cleanup workflow.
 - **Manual action after a failed compensation** (`CompensationFailed`), see Q5.
@@ -1241,6 +1258,11 @@ logging should drop to level `ERROR` without execution data.
 - **`ExecutionsFailed` includes business rejections** because rejected orders end in a Fail state (A18).
 - **Report window boundaries are in UTC**, and the GSI is eventually consistent: an order finalised in the
   last moment before a window closes could in theory be missed by that report.
+- **Report at very high volume.** `generate-report` reads every order of the period, page by page. We measured about
+  0.8 s for 6,400 orders, so its 300 s limit is enough for roughly 2 million orders per report (extrapolated). The index
+  has one partition per day: after writing 8,000 orders in 7 s (about 1,100 per second, 40 times the 28 per second of
+  Q4) the index lagged and a report started a few seconds later saw only 6,000–6,500 of them. Production fix: split the index key
+  (`day#shard`) or keep running totals with DynamoDB Streams.
 - **Single region, single currency (USD)**, no authentication on the upload side (anyone with S3 write access
   to `incoming/` can submit orders).
 - **Not tested by fault injection:** DynamoDB transaction conflicts, Lambda throttling and the EventBridge

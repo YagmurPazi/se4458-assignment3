@@ -1,4 +1,4 @@
-"""Run the mandatory test scenarios T1-T13 end to end and write tests/test-results.md (Faz 6).
+"""Run the mandatory test scenarios T1-T13 end to end and write tests/test-results.md.
 
 Every order goes through the real entry point: upload to s3://<orders-bucket>/incoming/
 -> EventBridge -> order workflow. The script then checks the workflow outcome and the

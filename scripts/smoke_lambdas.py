@@ -1,4 +1,4 @@
-"""Faz 2 smoke test: invoke every deployed Lambda directly, in workflow order,
+"""Smoke test: invoke every deployed Lambda directly, in workflow order,
 against the real DynamoDB tables, and check the results.
 
 No state machine is involved yet; this proves each function works on its own

@@ -5,12 +5,12 @@ Description: >
   Lambda, EventBridge, EventBridge Scheduler, DynamoDB and S3.
 
 # ---------------------------------------------------------------------------
-# Faz 1: data layer (DynamoDB tables + S3 buckets)
-# Faz 2: shared layer + 14 Lambda functions (one responsibility each)
-# Faz 3: order processing state machine
-# Faz 4: S3 -> EventBridge rule that starts the order workflow
-# Faz 5: reporting state machine + EventBridge Scheduler (DISABLED by default)
-# Faz 6: CloudWatch dashboard and saved Logs Insights queries
+# - data layer (DynamoDB tables + S3 buckets)
+# - shared layer + 14 Lambda functions (one responsibility each)
+# - order processing state machine
+# - S3 -> EventBridge rule that starts the order workflow
+# - reporting state machine + EventBridge Scheduler (DISABLED by default)
+# - CloudWatch dashboard and saved Logs Insights queries
 # ---------------------------------------------------------------------------
 
 Parameters:
@@ -232,8 +232,10 @@ Resources:
       Description: Idempotency gate - creates the PROCESSING order record or detects a duplicate
       CodeUri: functions/register_order/
       Policies:
-        - DynamoDBCrudPolicy:
-            TableName: !Ref OrdersTable
+        - Statement:
+            - Effect: Allow
+              Action: [dynamodb:PutItem, dynamodb:GetItem]
+              Resource: !GetAtt OrdersTable.Arn
 
   RegisterOrderLogGroup:
     Type: AWS::Logs::LogGroup
@@ -250,8 +252,10 @@ Resources:
       Description: Checks customer eligibility in the Customers table
       CodeUri: functions/check_customer/
       Policies:
-        - DynamoDBReadPolicy:
-            TableName: !Ref CustomersTable
+        - Statement:
+            - Effect: Allow
+              Action: [dynamodb:GetItem]
+              Resource: !GetAtt CustomersTable.Arn
 
   CheckCustomerLogGroup:
     Type: AWS::Logs::LogGroup
@@ -268,8 +272,10 @@ Resources:
       Description: Reads price and availability of one order item (Map iterator)
       CodeUri: functions/check_product/
       Policies:
-        - DynamoDBReadPolicy:
-            TableName: !Ref ProductsTable
+        - Statement:
+            - Effect: Allow
+              Action: [dynamodb:GetItem]
+              Resource: !GetAtt ProductsTable.Arn
 
   CheckProductLogGroup:
     Type: AWS::Logs::LogGroup
@@ -301,10 +307,14 @@ Resources:
       Description: Reserves stock for the order in one transaction before payment
       CodeUri: functions/reserve_inventory/
       Policies:
-        - DynamoDBCrudPolicy:
-            TableName: !Ref OrdersTable
-        - DynamoDBCrudPolicy:
-            TableName: !Ref ProductsTable
+        - Statement:
+            - Effect: Allow
+              Action: [dynamodb:GetItem, dynamodb:UpdateItem]
+              Resource: !GetAtt OrdersTable.Arn
+        - Statement:
+            - Effect: Allow
+              Action: [dynamodb:UpdateItem]
+              Resource: !GetAtt ProductsTable.Arn
 
   ReserveInventoryLogGroup:
     Type: AWS::Logs::LogGroup
@@ -321,8 +331,10 @@ Resources:
       Description: Simulated idempotent payment (one charge per orderId)
       CodeUri: functions/process_payment/
       Policies:
-        - DynamoDBCrudPolicy:
-            TableName: !Ref PaymentsTable
+        - Statement:
+            - Effect: Allow
+              Action: [dynamodb:GetItem, dynamodb:UpdateItem]
+              Resource: !GetAtt PaymentsTable.Arn
 
   ProcessPaymentLogGroup:
     Type: AWS::Logs::LogGroup
@@ -339,10 +351,14 @@ Resources:
       Description: Releases a reservation when the order will not complete
       CodeUri: functions/release_inventory/
       Policies:
-        - DynamoDBCrudPolicy:
-            TableName: !Ref OrdersTable
-        - DynamoDBCrudPolicy:
-            TableName: !Ref ProductsTable
+        - Statement:
+            - Effect: Allow
+              Action: [dynamodb:GetItem, dynamodb:UpdateItem]
+              Resource: !GetAtt OrdersTable.Arn
+        - Statement:
+            - Effect: Allow
+              Action: [dynamodb:UpdateItem]
+              Resource: !GetAtt ProductsTable.Arn
 
   ReleaseInventoryLogGroup:
     Type: AWS::Logs::LogGroup
@@ -359,10 +375,14 @@ Resources:
       Description: Confirms the order and deducts inventory in one transaction
       CodeUri: functions/commit_order/
       Policies:
-        - DynamoDBCrudPolicy:
-            TableName: !Ref OrdersTable
-        - DynamoDBCrudPolicy:
-            TableName: !Ref ProductsTable
+        - Statement:
+            - Effect: Allow
+              Action: [dynamodb:GetItem, dynamodb:UpdateItem]
+              Resource: !GetAtt OrdersTable.Arn
+        - Statement:
+            - Effect: Allow
+              Action: [dynamodb:UpdateItem]
+              Resource: !GetAtt ProductsTable.Arn
 
   CommitOrderLogGroup:
     Type: AWS::Logs::LogGroup
@@ -379,8 +399,14 @@ Resources:
       Description: Compensation - refunds a payment when commit fails
       CodeUri: functions/refund_payment/
       Policies:
-        - DynamoDBCrudPolicy:
-            TableName: !Ref PaymentsTable
+        - Statement:
+            - Effect: Allow
+              Action: [dynamodb:GetItem, dynamodb:UpdateItem]
+              Resource: !GetAtt PaymentsTable.Arn
+        - Statement:
+            - Effect: Allow
+              Action: [dynamodb:ConditionCheckItem]
+              Resource: !GetAtt OrdersTable.Arn
 
   RefundPaymentLogGroup:
     Type: AWS::Logs::LogGroup
@@ -397,8 +423,10 @@ Resources:
       Description: Persists a REJECTED order with reason and failed step
       CodeUri: functions/reject_order/
       Policies:
-        - DynamoDBCrudPolicy:
-            TableName: !Ref OrdersTable
+        - Statement:
+            - Effect: Allow
+              Action: [dynamodb:GetItem, dynamodb:UpdateItem]
+              Resource: !GetAtt OrdersTable.Arn
 
   RejectOrderLogGroup:
     Type: AWS::Logs::LogGroup
@@ -415,8 +443,10 @@ Resources:
       Description: Simulated customer notification, recorded on the order
       CodeUri: functions/send_notification/
       Policies:
-        - DynamoDBCrudPolicy:
-            TableName: !Ref OrdersTable
+        - Statement:
+            - Effect: Allow
+              Action: [dynamodb:UpdateItem]
+              Resource: !GetAtt OrdersTable.Arn
 
   SendNotificationLogGroup:
     Type: AWS::Logs::LogGroup
@@ -432,9 +462,13 @@ Resources:
       FunctionName: !Sub '${ProjectPrefix}-generate-report'
       Description: Summarises orders finalised in the reporting window
       CodeUri: functions/generate_report/
+      Timeout: 300                 # reads every order of the period, page by page
+      MemorySize: 512
       Policies:
-        - DynamoDBReadPolicy:
-            TableName: !Ref OrdersTable
+        - Statement:
+            - Effect: Allow
+              Action: [dynamodb:Query]
+              Resource: !Sub '${OrdersTable.Arn}/index/ProcessedDateIndex'
 
   GenerateReportLogGroup:
     Type: AWS::Logs::LogGroup
@@ -499,8 +533,10 @@ Resources:
             FunctionName: !Ref RejectOrderFunction
         - LambdaInvokePolicy:
             FunctionName: !Ref SendNotificationFunction
-        - DynamoDBCrudPolicy:            # MarkNotificationFailed (direct SDK integration)
-            TableName: !Ref OrdersTable
+        - Statement:                      # MarkNotificationFailed (direct DynamoDB integration)
+            - Effect: Allow
+              Action: dynamodb:UpdateItem
+              Resource: !GetAtt OrdersTable.Arn
         - Statement:                      # required for Step Functions -> CloudWatch Logs delivery
             - Effect: Allow
               Action:
@@ -523,7 +559,7 @@ Resources:
       RetentionInDays: !Ref LogRetentionDays
 
   # ---------------------------------------------------------------------------
-  # Trigger (Faz 4) - S3 "Object Created" -> EventBridge rule -> order workflow
+  # Trigger - S3 "Object Created" -> EventBridge rule -> order workflow
   # ---------------------------------------------------------------------------
   # Only incoming/*.json in the orders bucket starts a workflow. Nothing in the
   # system writes to incoming/, and reports go to a different bucket, so the
@@ -551,7 +587,6 @@ Resources:
         - Id: OrderProcessingWorkflow
           Arn: !Ref OrderProcessingStateMachine
           RoleArn: !GetAtt OrderUploadedRuleRole.Arn
-          # Same input shape that scripts/run_workflow.py sends by hand.
           # Placeholders are unquoted so EventBridge JSON-escapes the values.
           InputTransformer:
             InputPathsMap:
@@ -619,7 +654,7 @@ Resources:
                 aws:SourceArn: !GetAtt OrderUploadedRule.Arn
 
   # ---------------------------------------------------------------------------
-  # Reporting (Faz 5) - EventBridge Scheduler -> reporting workflow -> S3
+  # Reporting - EventBridge Scheduler -> reporting workflow -> S3
   # ---------------------------------------------------------------------------
   ReportingStateMachine:
     Type: AWS::Serverless::StateMachine
@@ -639,8 +674,10 @@ Resources:
       Policies:
         - LambdaInvokePolicy:
             FunctionName: !Ref GenerateReportFunction
-        - S3WritePolicy:                  # SaveReport (direct S3 SDK integration)
-            BucketName: !Ref ReportsBucket
+        - Statement:                      # SaveReport (direct S3 SDK integration)
+            - Effect: Allow
+              Action: s3:PutObject
+              Resource: !Sub '${ReportsBucket.Arn}/reports/*'
         - Statement:                      # required for Step Functions -> CloudWatch Logs delivery
             - Effect: Allow
               Action:
@@ -706,7 +743,7 @@ Resources:
                 Resource: !Ref ReportingStateMachine
 
   # ---------------------------------------------------------------------------
-  # Monitoring (Faz 6) - one dashboard + saved Logs Insights queries
+  # Monitoring - one dashboard + saved Logs Insights queries
   # ---------------------------------------------------------------------------
   MonitoringDashboard:
     Type: AWS::CloudWatch::Dashboard

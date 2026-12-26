@@ -68,7 +68,7 @@ order are reserved / released / committed, or none is.
 | `subtotal`, `discount`, `deliveryCharge`, `totalAmount`, `currency` | N / S | commit | `totalAmount` on a rejected order is the amount that would have been charged (0 if rejected before pricing) |
 | `paymentId`, `paymentStatus` | S | commit | Reference to the Payments record |
 | `rejectionReason`, `failedStep`, `rejectionDetails` | S | reject | Which operation failed and why (monitoring requirement) |
-| `refundStatus` | S | reject | Only on the compensation path |
+| `refundStatus` | S | reject | Only on the compensation path. A confirmed order is never refunded: `refund-payment` checks the order status in the same transaction |
 | `notificationStatus`, `notificationMessage`, `notifiedAt` | S | notify | `SENT` \| `SKIPPED_NO_CONTACT` \| `FAILED` |
 | `sourceBucket`, `sourceKey`, `executionArn` | S | register / reject | Traceability: file → execution → record |
 | `createdAt`, `reservedAt`, `releasedAt`, `updatedAt` | S | | |

@@ -1,4 +1,4 @@
-"""Control the report schedule and run the reporting workflow (Faz 5).
+"""Control the report schedule and run the reporting workflow.
 
     .venv/bin/python scripts/scheduler.py status        # schedule state + last reporting executions
     .venv/bin/python scripts/scheduler.py on            # enable (for the demo / T11)

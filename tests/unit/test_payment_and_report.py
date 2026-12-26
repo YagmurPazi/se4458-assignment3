@@ -72,3 +72,16 @@ def test_reject_ignores_non_string_order_id():
 def test_confirmation_message_has_total():
     msg = notify.build_message("ORD-1001", "CONFIRMED", "Ayşe Demir", 395, None)
     assert "ORD-1001" in msg and "$395.00" in msg and "Ayşe Demir" in msg
+
+
+def test_report_reads_every_page_and_excludes_the_window_end(monkeypatch):
+    pages = [
+        {"Items": [{"status": "CONFIRMED", "totalAmount": Decimal("10"), "processedAt": "2026-12-12T10:01:00.000Z"}],
+         "LastEvaluatedKey": {"orderId": "x"}},
+        {"Items": [{"status": "REJECTED", "processedAt": "2026-12-12T10:02:00.000Z"},
+                   {"status": "CONFIRMED", "totalAmount": Decimal("99"), "processedAt": "2026-12-12T10:05:00.000Z"}]},
+    ]
+    table = type("Orders", (), {"query": lambda self, **kwargs: pages[1 if "ExclusiveStartKey" in kwargs else 0]})()
+    monkeypatch.setattr(report.db, "orders", lambda: table)
+    s = report.summarise(report.fetch_orders(*report.window("2026-12-12T10:05:00Z", 5)))
+    assert (s["successfulOrders"], s["rejectedOrders"], s["totalRevenue"]) == (1, 1, Decimal("10.00"))

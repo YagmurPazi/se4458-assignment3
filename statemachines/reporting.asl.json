@@ -7,7 +7,7 @@
       "Type": "Task",
       "Comment": "Queries ProcessedDateIndex for the window and builds the summary (counts, revenue, timestamp).",
       "Resource": "${GenerateReportFunctionArn}",
-      "TimeoutSeconds": 60,
+      "TimeoutSeconds": 310,
       "Retry": [
         {
           "ErrorEquals": ["Lambda.ServiceException", "Lambda.AWSLambdaException", "Lambda.SdkClientException", "Lambda.TooManyRequestsException"],

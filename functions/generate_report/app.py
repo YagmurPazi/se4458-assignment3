@@ -40,33 +40,38 @@ def days_between(start, end) -> list[str]:
     return days
 
 
-def fetch_orders(start, end) -> list[dict]:
+def fetch_orders(start, end):
+    """Yield the orders of the window page by page, so memory use does not grow with their number."""
     start_s, end_s = iso(start), iso(end)
-    found = []
     for d in days_between(start, end):
         kwargs = {"IndexName": INDEX,
-                  "KeyConditionExpression": Key("processedDate").eq(d) & Key("processedAt").between(start_s, end_s)}
+                  "KeyConditionExpression": Key("processedDate").eq(d) & Key("processedAt").between(start_s, end_s),
+                  "ProjectionExpression": "#status, totalAmount, rejectionReason, processedAt",
+                  "ExpressionAttributeNames": {"#status": "status"}}
         while True:
             page = db.orders().query(**kwargs)
-            found.extend(i for i in page["Items"] if i["processedAt"] < end_s)   # half-open window
+            yield from (i for i in page["Items"] if i["processedAt"] < end_s)   # half-open window
             if "LastEvaluatedKey" not in page:
                 break
             kwargs["ExclusiveStartKey"] = page["LastEvaluatedKey"]
-    return found
 
 
-def summarise(orders: list[dict]) -> dict:
-    confirmed = [o for o in orders if o.get("status") == db.CONFIRMED]
-    rejected = [o for o in orders if o.get("status") == db.REJECTED]
+def summarise(orders) -> dict:
+    """Totals of an iterable of orders, read once."""
+    confirmed, revenue = 0, to_money(0)
     by_reason: dict[str, int] = {}
-    for o in rejected:
-        reason = o.get("rejectionReason", "UNKNOWN")
-        by_reason[reason] = by_reason.get(reason, 0) + 1
-    revenue = sum((to_money(o.get("totalAmount", 0)) for o in confirmed), to_money(0))
+    for o in orders:
+        if o.get("status") == db.CONFIRMED:
+            confirmed += 1
+            revenue += to_money(o.get("totalAmount", 0))
+        elif o.get("status") == db.REJECTED:
+            reason = o.get("rejectionReason", "UNKNOWN")
+            by_reason[reason] = by_reason.get(reason, 0) + 1
+    rejected = sum(by_reason.values())
     return {
-        "totalProcessedOrders": len(confirmed) + len(rejected),
-        "successfulOrders": len(confirmed),
-        "rejectedOrders": len(rejected),
+        "totalProcessedOrders": confirmed + rejected,
+        "successfulOrders": confirmed,
+        "rejectedOrders": rejected,
         "totalRevenue": revenue,
         "currency": rules.CURRENCY,
         "rejectionsByReason": dict(sorted(by_reason.items())),
@@ -76,8 +81,7 @@ def summarise(orders: list[dict]) -> dict:
 def handler(event, context):
     window_minutes = int(event.get("windowMinutes") or 5)
     start, end = window(event.get("scheduledTime"), window_minutes)
-    orders = fetch_orders(start, end)
-    summary = summarise(orders)
+    summary = summarise(fetch_orders(start, end))
 
     report = {
         "reportId": f"RPT-{end.strftime('%Y%m%dT%H%M%SZ')}-{uuid.uuid4().hex[:6]}",
@@ -89,6 +93,6 @@ def handler(event, context):
         "note": None,
     }
     s3_key = f"reports/{end.strftime('%Y/%m/%d')}/report-{end.strftime('%Y%m%dT%H%M%SZ')}.json"
-    log.info("Report generated", extra={"reportId": report["reportId"], "orders": len(orders),
+    log.info("Report generated", extra={"reportId": report["reportId"], "orders": summary["totalProcessedOrders"],
                                         "periodStart": report["periodStart"], "periodEnd": report["periodEnd"]})
     return to_jsonable({"report": report, "orderCount": summary["totalProcessedOrders"], "s3Key": s3_key})

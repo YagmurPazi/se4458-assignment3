@@ -1,4 +1,4 @@
-"""Business rules shared by several Lambdas (see PLAN.md §8 / README assumptions)."""
+"""Business rules shared by several Lambdas (see the assumptions in README section 5)."""
 from decimal import Decimal
 
 # Order validation (A1)
