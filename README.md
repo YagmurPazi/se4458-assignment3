@@ -112,35 +112,588 @@ and business-rule constants) is in a Lambda layer: [`functions/shared/python/sha
 
 ## 3. Workflow Descriptions
 
+Each workflow below has a flow diagram and its complete JSON definition. To view a workflow in AWS, copy the JSON
+and paste it into Step Functions → *Create state machine* → *Code*. The JSON is the same as the linked file in
+`statemachines/`, except that the `${...}` placeholders, which SAM fills in at deployment, are replaced with example
+names and the example account `123456789012`. To run it, replace these with your own resources or deploy the stack
+([Section 7](#7-deployment-and-configuration-instructions)).
+
 ### 3.1 Order processing workflow – [`statemachines/order-processing.asl.json`](statemachines/order-processing.asl.json)
 
 Input (built by the EventBridge InputTransformer):
 `{"source": {"bucket": "...", "key": "incoming/T1_valid.json", "eventId": "...", "eventTime": "..."}}`
 
+```mermaid
+flowchart TD
+    Start([S3 upload → EventBridge]) --> Initialize --> LoadOrder --> ValidateOrder --> IsOrderValid{IsOrderValid?}
+    IsOrderValid -- yes --> RegisterOrder --> IsDuplicate{IsDuplicate?}
+    IsDuplicate -- yes --> DuplicateIgnored([DuplicateIgnored: Succeed])
+    IsDuplicate -- no --> CheckCustomer & CheckItems
+    subgraph RunChecks [RunChecks: Parallel]
+        CheckCustomer
+        CheckItems[CheckItems: Map<br/>CheckProduct for each item]
+    end
+    CheckCustomer & CheckItems --> CanFulfill{CanFulfill?}
+    CanFulfill -- yes --> CalculateTotal --> ReserveInventory --> ProcessPayment[ProcessPayment<br/>Retry ×3 on temporary failure] --> CommitOrder --> SendConfirmation[SendConfirmation<br/>Retry ×2] --> OrderConfirmed([OrderConfirmed: Succeed])
+    SendConfirmation -. failed .-> MarkNotificationFailed --> OrderConfirmed
+
+    LoadOrder -. unreadable file .-> SetInvalidFile --> RejectOrder
+    IsOrderValid -- no --> SetInvalidOrder --> RejectOrder
+    CanFulfill -- customer not eligible --> SetCustomerRejected --> RejectOrder
+    CanFulfill -- item unavailable --> SetItemsUnavailable --> RejectOrder
+    ReserveInventory -. out of stock .-> SetOutOfStock --> RejectOrder
+    ProcessPayment -. declined or retries used up .-> ReleaseAfterPaymentFailure --> SetPaymentFailed --> RejectOrder
+    CommitOrder -. unexpected error .-> RefundAfterError --> ReleaseAfterError --> SetSystemError --> RejectOrder
+    RejectOrder --> SendRejectionNotice --> OrderRejected([OrderRejected: Fail])
+
+    classDef ok fill:#b2f2bb,stroke:#2b8a3e,color:#000
+    classDef bad fill:#ffc9c9,stroke:#c92a2a,color:#000
+    class OrderConfirmed,DuplicateIgnored ok
+    class OrderRejected bad
 ```
-Initialize (Pass)
-LoadOrder ──────── Catch InvalidOrderFileError ─► SetInvalidFile ───────────────────────┐
-ValidateOrder                                                                           │
-◇ IsOrderValid ─── false ─► SetInvalidOrder ────────────────────────────────────────────┤
-RegisterOrder                                                                           │
-◇ IsDuplicate ──── true ──► DuplicateIgnored (Succeed)                                  │
-RunChecks (Parallel)                                                                    │
-  ├─ CheckCustomer                                                                      │
-  └─ CheckItems (Map, one iteration per item, MaxConcurrency 10) → CheckProduct         │
-◇ CanFulfill ───── customer not eligible ─► SetCustomerRejected ───────────────────────┤
-               └── any item unavailable ──► SetItemsUnavailable ───────────────────────┤
-CalculateTotal                                                                          │
-ReserveInventory ─ Catch OutOfStockError ─► SetOutOfStock ──────────────────────────────┤
-ProcessPayment   [Retry TransientPaymentError: 2 s, ×3, backoff 2, jitter]              │
-  └─ Catch declined / retries exhausted ─► ReleaseAfterPaymentFailure ─► SetPaymentFailed┤
-CommitOrder ────── Catch ALL ─► RefundAfterError ─► ReleaseAfterError ─► SetSystemError ┤
-SendConfirmation [Retry NotificationError ×2]                                           │
-  └─ Catch ─► MarkNotificationFailed (direct DynamoDB updateItem)                       │
-OrderConfirmed (Succeed)                                                                ▼
-                       RejectOrder ─► SendRejectionNotice ─► OrderRejected (Fail)
-CompensationFailed (Fail)  – refund or release failed after retries (manual action)
-PersistenceFailed (Fail)   – the rejection could not be written after retries
+
+Solid arrows are normal transitions, dotted arrows are `Catch` routes. To keep the diagram readable it leaves out
+the rare error routes:
+
+- An unexpected error before the reservation goes to `SetSystemError`; from `ReserveInventory` or
+  `ProcessPayment` it goes to `RefundAfterError`.
+- If a release or refund still fails after its retries, the execution ends in `CompensationFailed` (Fail, manual action).
+- If the rejection cannot be written to the database, it ends in `PersistenceFailed` (Fail).
+
+<details>
+<summary><b>Full workflow definition: order processing (ASL JSON)</b> (click to open, then use the copy button)</summary>
+
+```json
+{
+  "Comment": "SE 4458 - Order processing workflow (STANDARD). Triggered by S3 -> EventBridge with input {\"source\": {\"bucket\", \"key\", \"eventId\", \"eventTime\"}}. Stock model: reserve -> pay -> commit, release on failure.",
+  "QueryLanguage": "JSONPath",
+  "StartAt": "Initialize",
+  "States": {
+    "Initialize": {
+      "Type": "Pass",
+      "Comment": "Creates every state field up front so later JSONPath references never point to a missing path.",
+      "Parameters": {
+        "source.$": "$.source",
+        "executionArn.$": "$$.Execution.Id",
+        "order": null,
+        "validation": null,
+        "registration": null,
+        "checks": { "customer": null, "items": [] },
+        "pricing": null,
+        "reservation": null,
+        "payment": null,
+        "commit": null,
+        "refund": null,
+        "rejection": null,
+        "error": null
+      },
+      "Next": "LoadOrder"
+    },
+
+    "LoadOrder": {
+      "Type": "Task",
+      "Comment": "Reads the uploaded JSON file from S3.",
+      "Resource": "arn:aws:lambda:eu-north-1:123456789012:function:se4458-load-order",
+      "Parameters": {
+        "bucket.$": "$.source.bucket",
+        "key.$": "$.source.key"
+      },
+      "ResultPath": "$.order",
+      "TimeoutSeconds": 30,
+      "Retry": [
+        {
+          "ErrorEquals": ["Lambda.ServiceException", "Lambda.AWSLambdaException", "Lambda.SdkClientException", "Lambda.TooManyRequestsException"],
+          "IntervalSeconds": 2, "MaxAttempts": 3, "BackoffRate": 2, "JitterStrategy": "FULL"
+        }
+      ],
+      "Catch": [
+        { "ErrorEquals": ["InvalidOrderFileError"], "ResultPath": "$.error", "Next": "SetInvalidFile" },
+        { "ErrorEquals": ["States.ALL"], "ResultPath": "$.error", "Next": "SetSystemError" }
+      ],
+      "Next": "ValidateOrder"
+    },
+
+    "ValidateOrder": {
+      "Type": "Task",
+      "Comment": "Structural / format validation (assumption A1).",
+      "Resource": "arn:aws:lambda:eu-north-1:123456789012:function:se4458-validate-order",
+      "InputPath": "$.order",
+      "ResultPath": "$.validation",
+      "TimeoutSeconds": 30,
+      "Retry": [
+        {
+          "ErrorEquals": ["Lambda.ServiceException", "Lambda.AWSLambdaException", "Lambda.SdkClientException", "Lambda.TooManyRequestsException"],
+          "IntervalSeconds": 2, "MaxAttempts": 3, "BackoffRate": 2, "JitterStrategy": "FULL"
+        }
+      ],
+      "Catch": [
+        { "ErrorEquals": ["States.ALL"], "ResultPath": "$.error", "Next": "SetSystemError" }
+      ],
+      "Next": "IsOrderValid"
+    },
+
+    "IsOrderValid": {
+      "Type": "Choice",
+      "Choices": [
+        { "Variable": "$.validation.valid", "BooleanEquals": false, "Next": "SetInvalidOrder" }
+      ],
+      "Default": "RegisterOrder"
+    },
+
+    "RegisterOrder": {
+      "Type": "Task",
+      "Comment": "Idempotency gate: creates the PROCESSING record or reports a duplicate orderId.",
+      "Resource": "arn:aws:lambda:eu-north-1:123456789012:function:se4458-register-order",
+      "Parameters": {
+        "order.$": "$.order",
+        "source.$": "$.source",
+        "executionArn.$": "$.executionArn"
+      },
+      "ResultPath": "$.registration",
+      "TimeoutSeconds": 30,
+      "Retry": [
+        {
+          "ErrorEquals": ["Lambda.ServiceException", "Lambda.AWSLambdaException", "Lambda.SdkClientException", "Lambda.TooManyRequestsException"],
+          "IntervalSeconds": 2, "MaxAttempts": 3, "BackoffRate": 2, "JitterStrategy": "FULL"
+        }
+      ],
+      "Catch": [
+        { "ErrorEquals": ["States.ALL"], "ResultPath": "$.error", "Next": "SetSystemError" }
+      ],
+      "Next": "IsDuplicate"
+    },
+
+    "IsDuplicate": {
+      "Type": "Choice",
+      "Choices": [
+        { "Variable": "$.registration.isDuplicate", "BooleanEquals": true, "Next": "DuplicateIgnored" }
+      ],
+      "Default": "RunChecks"
+    },
+
+    "DuplicateIgnored": {
+      "Type": "Succeed",
+      "Comment": "Same orderId was already submitted: no payment, no inventory change (T8)."
+    },
+
+    "RunChecks": {
+      "Type": "Parallel",
+      "Comment": "Customer eligibility and product checks are independent of each other, so they run in parallel.",
+      "Branches": [
+        {
+          "StartAt": "CheckCustomer",
+          "States": {
+            "CheckCustomer": {
+              "Type": "Task",
+              "Resource": "arn:aws:lambda:eu-north-1:123456789012:function:se4458-check-customer",
+              "Parameters": { "customerId.$": "$.order.customerId" },
+              "TimeoutSeconds": 30,
+              "Retry": [
+                {
+                  "ErrorEquals": ["Lambda.ServiceException", "Lambda.AWSLambdaException", "Lambda.SdkClientException", "Lambda.TooManyRequestsException"],
+                  "IntervalSeconds": 2, "MaxAttempts": 3, "BackoffRate": 2, "JitterStrategy": "FULL"
+                }
+              ],
+              "End": true
+            }
+          }
+        },
+        {
+          "StartAt": "CheckItems",
+          "States": {
+            "CheckItems": {
+              "Type": "Map",
+              "Comment": "One CheckProduct per order item (price + availability from the Products table).",
+              "ItemsPath": "$.order.items",
+              "ItemSelector": {
+                "productId.$": "$$.Map.Item.Value.productId",
+                "quantity.$": "$$.Map.Item.Value.quantity"
+              },
+              "MaxConcurrency": 10,
+              "ItemProcessor": {
+                "ProcessorConfig": { "Mode": "INLINE" },
+                "StartAt": "CheckProduct",
+                "States": {
+                  "CheckProduct": {
+                    "Type": "Task",
+                    "Resource": "arn:aws:lambda:eu-north-1:123456789012:function:se4458-check-product",
+                    "TimeoutSeconds": 30,
+                    "Retry": [
+                      {
+                        "ErrorEquals": ["Lambda.ServiceException", "Lambda.AWSLambdaException", "Lambda.SdkClientException", "Lambda.TooManyRequestsException"],
+                        "IntervalSeconds": 2, "MaxAttempts": 3, "BackoffRate": 2, "JitterStrategy": "FULL"
+                      }
+                    ],
+                    "End": true
+                  }
+                }
+              },
+              "End": true
+            }
+          }
+        }
+      ],
+      "ResultSelector": {
+        "customer.$": "$[0]",
+        "items.$": "$[1]"
+      },
+      "ResultPath": "$.checks",
+      "Catch": [
+        { "ErrorEquals": ["States.ALL"], "ResultPath": "$.error", "Next": "SetSystemError" }
+      ],
+      "Next": "CanFulfill"
+    },
+
+    "CanFulfill": {
+      "Type": "Choice",
+      "Comment": "JSONata is used only here: 'is any Map result unavailable?' cannot be expressed with JSONPath Choice rules.",
+      "QueryLanguage": "JSONata",
+      "Choices": [
+        { "Condition": "{% $states.input.checks.customer.eligible = false %}", "Next": "SetCustomerRejected" },
+        { "Condition": "{% $count($states.input.checks.items[available = false]) > 0 %}", "Next": "SetItemsUnavailable" }
+      ],
+      "Default": "CalculateTotal"
+    },
+
+    "CalculateTotal": {
+      "Type": "Task",
+      "Comment": "Subtotal, 10% discount above $500, $15 express charge; prices are snapshotted here.",
+      "Resource": "arn:aws:lambda:eu-north-1:123456789012:function:se4458-calculate-total",
+      "Parameters": {
+        "orderId.$": "$.order.orderId",
+        "items.$": "$.checks.items",
+        "deliveryType.$": "$.order.deliveryType"
+      },
+      "ResultPath": "$.pricing",
+      "TimeoutSeconds": 30,
+      "Retry": [
+        {
+          "ErrorEquals": ["Lambda.ServiceException", "Lambda.AWSLambdaException", "Lambda.SdkClientException", "Lambda.TooManyRequestsException"],
+          "IntervalSeconds": 2, "MaxAttempts": 3, "BackoffRate": 2, "JitterStrategy": "FULL"
+        }
+      ],
+      "Catch": [
+        { "ErrorEquals": ["States.ALL"], "ResultPath": "$.error", "Next": "SetSystemError" }
+      ],
+      "Next": "ReserveInventory"
+    },
+
+    "ReserveInventory": {
+      "Type": "Task",
+      "Comment": "Holds stock before payment. Exactly one of two racing orders can reserve the last unit.",
+      "Resource": "arn:aws:lambda:eu-north-1:123456789012:function:se4458-reserve-inventory",
+      "Parameters": {
+        "orderId.$": "$.order.orderId",
+        "items.$": "$.pricing.items"
+      },
+      "ResultPath": "$.reservation",
+      "TimeoutSeconds": 30,
+      "Retry": [
+        { "ErrorEquals": ["TransactionConflictError"], "IntervalSeconds": 1, "MaxAttempts": 5, "BackoffRate": 1.5, "JitterStrategy": "FULL" },
+        {
+          "ErrorEquals": ["Lambda.ServiceException", "Lambda.AWSLambdaException", "Lambda.SdkClientException", "Lambda.TooManyRequestsException"],
+          "IntervalSeconds": 2, "MaxAttempts": 3, "BackoffRate": 2, "JitterStrategy": "FULL"
+        }
+      ],
+      "Catch": [
+        { "ErrorEquals": ["OutOfStockError"], "ResultPath": "$.error", "Next": "SetOutOfStock" },
+        { "ErrorEquals": ["States.ALL"], "ResultPath": "$.error", "Next": "RefundAfterError" }
+      ],
+      "Next": "ProcessPayment"
+    },
+
+    "ProcessPayment": {
+      "Type": "Task",
+      "Comment": "Simulated, idempotent payment. Temporary failures are retried; permanent failures release the reservation.",
+      "Resource": "arn:aws:lambda:eu-north-1:123456789012:function:se4458-process-payment",
+      "Parameters": {
+        "orderId.$": "$.order.orderId",
+        "amount.$": "$.pricing.totalAmount",
+        "paymentMethod.$": "$.order.paymentMethod",
+        "order.$": "$.order",
+        "retryCount.$": "$$.State.RetryCount"
+      },
+      "ResultPath": "$.payment",
+      "TimeoutSeconds": 30,
+      "Retry": [
+        { "ErrorEquals": ["TransientPaymentError"], "IntervalSeconds": 2, "MaxAttempts": 3, "BackoffRate": 2, "JitterStrategy": "FULL" },
+        {
+          "ErrorEquals": ["Lambda.ServiceException", "Lambda.AWSLambdaException", "Lambda.SdkClientException", "Lambda.TooManyRequestsException"],
+          "IntervalSeconds": 2, "MaxAttempts": 3, "BackoffRate": 2, "JitterStrategy": "FULL"
+        }
+      ],
+      "Catch": [
+        { "ErrorEquals": ["PaymentDeclinedError", "TransientPaymentError"], "ResultPath": "$.error", "Next": "ReleaseAfterPaymentFailure" },
+        { "ErrorEquals": ["States.ALL"], "ResultPath": "$.error", "Next": "RefundAfterError" }
+      ],
+      "Next": "CommitOrder"
+    },
+
+    "CommitOrder": {
+      "Type": "Task",
+      "Comment": "One transaction: order CONFIRMED + reserved stock deducted from on-hand stock.",
+      "Resource": "arn:aws:lambda:eu-north-1:123456789012:function:se4458-commit-order",
+      "Parameters": {
+        "orderId.$": "$.order.orderId",
+        "pricing.$": "$.pricing",
+        "payment.$": "$.payment"
+      },
+      "ResultPath": "$.commit",
+      "TimeoutSeconds": 30,
+      "Retry": [
+        { "ErrorEquals": ["TransactionConflictError"], "IntervalSeconds": 1, "MaxAttempts": 5, "BackoffRate": 1.5, "JitterStrategy": "FULL" },
+        {
+          "ErrorEquals": ["Lambda.ServiceException", "Lambda.AWSLambdaException", "Lambda.SdkClientException", "Lambda.TooManyRequestsException"],
+          "IntervalSeconds": 2, "MaxAttempts": 3, "BackoffRate": 2, "JitterStrategy": "FULL"
+        }
+      ],
+      "Catch": [
+        { "ErrorEquals": ["States.ALL"], "ResultPath": "$.error", "Next": "RefundAfterError" }
+      ],
+      "Next": "SendConfirmation"
+    },
+
+    "SendConfirmation": {
+      "Type": "Task",
+      "Comment": "Runs after payment and never loops back, so a notification failure cannot repeat the payment.",
+      "Resource": "arn:aws:lambda:eu-north-1:123456789012:function:se4458-send-notification",
+      "Parameters": {
+        "orderId.$": "$.order.orderId",
+        "outcome": "CONFIRMED",
+        "customer.$": "$.checks.customer",
+        "totalAmount.$": "$.pricing.totalAmount",
+        "order.$": "$.order"
+      },
+      "ResultPath": "$.notification",
+      "TimeoutSeconds": 30,
+      "Retry": [
+        { "ErrorEquals": ["NotificationError"], "IntervalSeconds": 1, "MaxAttempts": 2, "BackoffRate": 2, "JitterStrategy": "FULL" },
+        {
+          "ErrorEquals": ["Lambda.ServiceException", "Lambda.AWSLambdaException", "Lambda.SdkClientException", "Lambda.TooManyRequestsException"],
+          "IntervalSeconds": 2, "MaxAttempts": 3, "BackoffRate": 2, "JitterStrategy": "FULL"
+        }
+      ],
+      "Catch": [
+        { "ErrorEquals": ["States.ALL"], "ResultPath": "$.notificationError", "Next": "MarkNotificationFailed" }
+      ],
+      "Next": "OrderConfirmed"
+    },
+
+    "MarkNotificationFailed": {
+      "Type": "Task",
+      "Comment": "Direct DynamoDB integration (no Lambda): the order stays CONFIRMED, only the notification is marked FAILED.",
+      "Resource": "arn:aws:states:::dynamodb:updateItem",
+      "Parameters": {
+        "TableName": "se4458-Orders",
+        "Key": { "orderId": { "S.$": "$.order.orderId" } },
+        "UpdateExpression": "SET notificationStatus = :s, notificationError = :e",
+        "ExpressionAttributeValues": {
+          ":s": { "S": "FAILED" },
+          ":e": { "S.$": "$.notificationError.Error" }
+        }
+      },
+      "ResultPath": null,
+      "Retry": [
+        { "ErrorEquals": ["States.ALL"], "IntervalSeconds": 1, "MaxAttempts": 3, "BackoffRate": 2, "JitterStrategy": "FULL" }
+      ],
+      "Catch": [
+        { "ErrorEquals": ["States.ALL"], "ResultPath": "$.markError", "Next": "OrderConfirmed" }
+      ],
+      "Next": "OrderConfirmed"
+    },
+
+    "OrderConfirmed": {
+      "Type": "Succeed",
+      "Comment": "Order paid, confirmed and inventory updated."
+    },
+
+    "SetInvalidFile": {
+      "Type": "Pass",
+      "Parameters": { "reason": "INVALID_FORMAT", "failedStep": "LoadOrder", "details.$": "$.error.Cause" },
+      "ResultPath": "$.rejection",
+      "Next": "RejectOrder"
+    },
+
+    "SetInvalidOrder": {
+      "Type": "Pass",
+      "Parameters": { "reason": "INVALID_ORDER", "failedStep": "ValidateOrder", "details.$": "States.JsonToString($.validation.errors)" },
+      "ResultPath": "$.rejection",
+      "Next": "RejectOrder"
+    },
+
+    "SetCustomerRejected": {
+      "Type": "Pass",
+      "Parameters": {
+        "reason.$": "$.checks.customer.reason",
+        "failedStep": "CheckCustomer",
+        "details.$": "States.Format('Customer {} is not eligible', $.order.customerId)"
+      },
+      "ResultPath": "$.rejection",
+      "Next": "RejectOrder"
+    },
+
+    "SetItemsUnavailable": {
+      "Type": "Pass",
+      "QueryLanguage": "JSONata",
+      "Output": "{% $merge([$states.input, {'rejection': {'reason': $count($states.input.checks.items[reason = 'PRODUCT_NOT_FOUND']) > 0 ? 'PRODUCT_NOT_FOUND' : 'INSUFFICIENT_STOCK', 'failedStep': 'CheckProduct', 'details': $join([$states.input.checks.items[available = false].(productId & ': ' & reason & ' (requested ' & $string(requestedQuantity) & ', available ' & $string(availableQuantity) & ')')], '; ')}}]) %}",
+      "Next": "RejectOrder"
+    },
+
+    "SetOutOfStock": {
+      "Type": "Pass",
+      "Parameters": { "reason": "OUT_OF_STOCK", "failedStep": "ReserveInventory", "details.$": "$.error.Cause" },
+      "ResultPath": "$.rejection",
+      "Next": "RejectOrder"
+    },
+
+    "ReleaseAfterPaymentFailure": {
+      "Type": "Task",
+      "Comment": "Payment failed: give the reserved stock back.",
+      "Resource": "arn:aws:lambda:eu-north-1:123456789012:function:se4458-release-inventory",
+      "Parameters": {
+        "orderId.$": "$.order.orderId",
+        "items.$": "$.pricing.items"
+      },
+      "ResultPath": "$.release",
+      "TimeoutSeconds": 30,
+      "Retry": [
+        { "ErrorEquals": ["TransactionConflictError"], "IntervalSeconds": 1, "MaxAttempts": 5, "BackoffRate": 1.5, "JitterStrategy": "FULL" },
+        {
+          "ErrorEquals": ["Lambda.ServiceException", "Lambda.AWSLambdaException", "Lambda.SdkClientException", "Lambda.TooManyRequestsException"],
+          "IntervalSeconds": 2, "MaxAttempts": 3, "BackoffRate": 2, "JitterStrategy": "FULL"
+        }
+      ],
+      "Catch": [
+        { "ErrorEquals": ["States.ALL"], "ResultPath": "$.compensationError", "Next": "CompensationFailed" }
+      ],
+      "Next": "SetPaymentFailed"
+    },
+
+    "SetPaymentFailed": {
+      "Type": "Pass",
+      "QueryLanguage": "JSONata",
+      "Output": "{% $merge([$states.input, {'rejection': {'reason': $states.input.error.Error = 'PaymentDeclinedError' ? 'PAYMENT_DECLINED' : 'PAYMENT_UNAVAILABLE', 'failedStep': 'ProcessPayment', 'details': $states.input.error.Cause}}]) %}",
+      "Next": "RejectOrder"
+    },
+
+    "RefundAfterError": {
+      "Type": "Task",
+      "Comment": "Compensation for an unexpected error: refund if a payment was taken (no-op otherwise).",
+      "Resource": "arn:aws:lambda:eu-north-1:123456789012:function:se4458-refund-payment",
+      "Parameters": { "orderId.$": "$.order.orderId" },
+      "ResultPath": "$.refund",
+      "TimeoutSeconds": 30,
+      "Retry": [
+        { "ErrorEquals": ["States.ALL"], "IntervalSeconds": 2, "MaxAttempts": 3, "BackoffRate": 2, "JitterStrategy": "FULL" }
+      ],
+      "Catch": [
+        { "ErrorEquals": ["States.ALL"], "ResultPath": "$.compensationError", "Next": "CompensationFailed" }
+      ],
+      "Next": "ReleaseAfterError"
+    },
+
+    "ReleaseAfterError": {
+      "Type": "Task",
+      "Comment": "Compensation for an unexpected error: release the reservation (no-op if none).",
+      "Resource": "arn:aws:lambda:eu-north-1:123456789012:function:se4458-release-inventory",
+      "Parameters": {
+        "orderId.$": "$.order.orderId",
+        "items.$": "$.pricing.items"
+      },
+      "ResultPath": "$.release",
+      "TimeoutSeconds": 30,
+      "Retry": [
+        { "ErrorEquals": ["States.ALL"], "IntervalSeconds": 2, "MaxAttempts": 3, "BackoffRate": 2, "JitterStrategy": "FULL" }
+      ],
+      "Catch": [
+        { "ErrorEquals": ["States.ALL"], "ResultPath": "$.compensationError", "Next": "CompensationFailed" }
+      ],
+      "Next": "SetSystemError"
+    },
+
+    "SetSystemError": {
+      "Type": "Pass",
+      "Comment": "Unexpected technical error. The exact failed state is visible in the execution history (executionArn is stored on the order).",
+      "Parameters": {
+        "reason": "SYSTEM_ERROR",
+        "failedStep": "SeeExecutionHistory",
+        "details.$": "States.Format('{}: {}', $.error.Error, $.error.Cause)"
+      },
+      "ResultPath": "$.rejection",
+      "Next": "RejectOrder"
+    },
+
+    "RejectOrder": {
+      "Type": "Task",
+      "Comment": "Every rejection path ends here: persists REJECTED with reason and failed step.",
+      "Resource": "arn:aws:lambda:eu-north-1:123456789012:function:se4458-reject-order",
+      "Parameters": {
+        "order.$": "$.order",
+        "source.$": "$.source",
+        "executionArn.$": "$.executionArn",
+        "rejection.$": "$.rejection",
+        "pricing.$": "$.pricing",
+        "refund.$": "$.refund"
+      },
+      "ResultPath": "$.rejectResult",
+      "TimeoutSeconds": 30,
+      "Retry": [
+        { "ErrorEquals": ["States.ALL"], "IntervalSeconds": 2, "MaxAttempts": 3, "BackoffRate": 2, "JitterStrategy": "FULL" }
+      ],
+      "Catch": [
+        { "ErrorEquals": ["States.ALL"], "ResultPath": "$.persistError", "Next": "PersistenceFailed" }
+      ],
+      "Next": "SendRejectionNotice"
+    },
+
+    "SendRejectionNotice": {
+      "Type": "Task",
+      "Comment": "Best effort: a failed rejection notice does not change the outcome.",
+      "Resource": "arn:aws:lambda:eu-north-1:123456789012:function:se4458-send-notification",
+      "Parameters": {
+        "orderId.$": "$.rejectResult.orderId",
+        "outcome": "REJECTED",
+        "customer.$": "$.checks.customer",
+        "reason.$": "$.rejection.reason",
+        "order.$": "$.order",
+        "recordOnOrder.$": "$.rejectResult.persisted"
+      },
+      "ResultPath": "$.notification",
+      "TimeoutSeconds": 30,
+      "Retry": [
+        { "ErrorEquals": ["NotificationError"], "IntervalSeconds": 1, "MaxAttempts": 1, "BackoffRate": 2 }
+      ],
+      "Catch": [
+        { "ErrorEquals": ["States.ALL"], "ResultPath": "$.notificationError", "Next": "OrderRejected" }
+      ],
+      "Next": "OrderRejected"
+    },
+
+    "OrderRejected": {
+      "Type": "Fail",
+      "Comment": "Business rejection, persisted as REJECTED. Shown as a failed execution in the console.",
+      "ErrorPath": "$.rejection.reason",
+      "CausePath": "States.Format('Order {} rejected at {}: {}', $.rejectResult.orderId, $.rejection.failedStep, $.rejection.details)"
+    },
+
+    "CompensationFailed": {
+      "Type": "Fail",
+      "Comment": "Refund or release failed after retries: manual action needed (known limitation A10).",
+      "Error": "CompensationFailed",
+      "CausePath": "States.Format('Manual action needed for order {}', $.order.orderId)"
+    },
+
+    "PersistenceFailed": {
+      "Type": "Fail",
+      "Comment": "The REJECTED result could not be written after retries.",
+      "Error": "PersistenceFailed",
+      "CausePath": "States.Format('Could not persist rejection for source {}', $.source.key)"
+    }
+  }
+}
 ```
+
+</details>
 
 | Required element | Where |
 |---|---|
@@ -169,12 +722,96 @@ cannot be expressed with a JSONPath Choice rule. The rest of the workflow uses J
 
 Input from EventBridge Scheduler: `{"scheduledTime": "<aws.scheduler.scheduled-time>", "windowMinutes": 5}`
 
+```mermaid
+flowchart LR
+    Start([EventBridge Scheduler]) --> GenerateReport[GenerateReport<br/>Lambda: query orders of the period] --> HasOrders{HasOrders?}
+    HasOrders -- yes --> SaveReport[SaveReport<br/>S3 putObject] --> ReportGenerated([ReportGenerated: Succeed])
+    HasOrders -- no --> MarkEmptyReport[MarkEmptyReport<br/>adds a note] --> SaveReport
+    GenerateReport & SaveReport -. error .-> ReportFailed([ReportFailed: Fail])
+
+    classDef ok fill:#b2f2bb,stroke:#2b8a3e,color:#000
+    classDef bad fill:#ffc9c9,stroke:#c92a2a,color:#000
+    class ReportGenerated ok
+    class ReportFailed bad
 ```
-GenerateReport (Lambda: query ProcessedDateIndex for [scheduledTime − windowMinutes, scheduledTime))
-◇ HasOrders ── orderCount = 0 ─► MarkEmptyReport (Pass: note = "No orders processed in this period")
-SaveReport   (direct S3 SDK integration putObject – no Lambda needed)
-ReportGenerated (Succeed)                 Catch ALL ─► ReportFailed (Fail)
+
+<details>
+<summary><b>Full workflow definition: reporting (ASL JSON)</b> (click to open, then use the copy button)</summary>
+
+```json
+{
+  "Comment": "SE 4458 - Scheduled reporting workflow (STANDARD). Started by EventBridge Scheduler with input {\"scheduledTime\": \"<aws.scheduler.scheduled-time>\", \"windowMinutes\": n}. Summarises orders finalised in [scheduledTime - windowMinutes, scheduledTime) and stores the report in S3.",
+  "QueryLanguage": "JSONPath",
+  "StartAt": "GenerateReport",
+  "States": {
+    "GenerateReport": {
+      "Type": "Task",
+      "Comment": "Queries ProcessedDateIndex for the window and builds the summary (counts, revenue, timestamp).",
+      "Resource": "arn:aws:lambda:eu-north-1:123456789012:function:se4458-generate-report",
+      "TimeoutSeconds": 60,
+      "Retry": [
+        {
+          "ErrorEquals": ["Lambda.ServiceException", "Lambda.AWSLambdaException", "Lambda.SdkClientException", "Lambda.TooManyRequestsException"],
+          "IntervalSeconds": 2, "MaxAttempts": 3, "BackoffRate": 2, "JitterStrategy": "FULL"
+        }
+      ],
+      "Catch": [
+        { "ErrorEquals": ["States.ALL"], "ResultPath": "$.error", "Next": "ReportFailed" }
+      ],
+      "Next": "HasOrders"
+    },
+
+    "HasOrders": {
+      "Type": "Choice",
+      "Choices": [
+        { "Variable": "$.orderCount", "NumericEquals": 0, "Next": "MarkEmptyReport" }
+      ],
+      "Default": "SaveReport"
+    },
+
+    "MarkEmptyReport": {
+      "Type": "Pass",
+      "Comment": "An empty period still produces a report (all zeros) so a missing report always means a failure (assumption A14).",
+      "Result": "No orders processed in this period",
+      "ResultPath": "$.report.note",
+      "Next": "SaveReport"
+    },
+
+    "SaveReport": {
+      "Type": "Task",
+      "Comment": "Direct S3 SDK integration (no Lambda needed to write a file).",
+      "Resource": "arn:aws:states:::aws-sdk:s3:putObject",
+      "Parameters": {
+        "Bucket": "se4458-reports-123456789012",
+        "Key.$": "$.s3Key",
+        "Body.$": "$.report",
+        "ContentType": "application/json"
+      },
+      "ResultPath": "$.saved",
+      "Retry": [
+        { "ErrorEquals": ["States.ALL"], "IntervalSeconds": 2, "MaxAttempts": 3, "BackoffRate": 2, "JitterStrategy": "FULL" }
+      ],
+      "Catch": [
+        { "ErrorEquals": ["States.ALL"], "ResultPath": "$.error", "Next": "ReportFailed" }
+      ],
+      "Next": "ReportGenerated"
+    },
+
+    "ReportGenerated": {
+      "Type": "Succeed"
+    },
+
+    "ReportFailed": {
+      "Type": "Fail",
+      "Comment": "Report could not be generated or stored; the next scheduled run is independent.",
+      "ErrorPath": "$.error.Error",
+      "CausePath": "$.error.Cause"
+    }
+  }
+}
 ```
+
+</details>
 
 Example report (T11, generated by the scheduler):
 
