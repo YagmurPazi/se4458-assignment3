@@ -6,7 +6,7 @@ customer and the products, calculates the total, reserves stock, takes a simulat
 rejects the order, updates inventory and notifies the customer. A second workflow, started by
 EventBridge Scheduler, writes a summary report of processed orders to S3.
 
-- **Demo video:** _link will be added here_ (YouTube unlisted / Google Drive – not stored in this repository)
+- **Demo video:** https://youtu.be/mLla1FJ_Ero (YouTube, unlisted)
 - **Region:** `eu-north-1` (Stockholm) · **Infrastructure as code:** AWS SAM ([`template.yaml`](template.yaml))
 - **Test results:** [`tests/test-results.md`](tests/test-results.md) – 13 / 13 scenarios passed on the deployed system
 
